@@ -210,12 +210,15 @@ def evaluate_decision(
             x_exp, y_exp, np.asarray(top1["refined_y"], dtype=np.float64), anode_wl
         )
 
+    max_res_rel = max((float(p.get("rel_to_original", 0.0)) for p in residual_peaks), default=0.0)
+
     if (
         0.25 <= cov1 < 0.78
         and ghost1 <= 0.22
         and cos1 >= 0.45
         and (icorr1 >= 0.60 or r2_1 >= 0.25)
         and len(residual_peaks) >= 2
+        and (r2_1 < 0.88 or max_res_rel >= 0.15)
     ):
         return {
             "status": "MULTIPHASE_SUSPECTED",

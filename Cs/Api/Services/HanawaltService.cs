@@ -74,7 +74,7 @@ namespace Api.Services
         {
             var ids = new List<int>();
             double wl = AnodeWavelengths.TryGetValue(anode ?? "Cu", out double foundWl) ? foundWl : 1.54060;
-            const double deltaTwoTheta = 0.30;
+            const double deltaTwoTheta = 0.40;
 
             var buckets = new List<(double DMin, double DMax, double Weight)>();
             foreach (double d in dValues)

@@ -78,7 +78,7 @@ def _estimate_zero_shift(
     theor_tth: np.ndarray,
     theor_rel: np.ndarray,
     exp_tth: np.ndarray,
-    max_shift: float = 0.25,
+    max_shift: float = 0.40,
 ) -> float:
     k = min(len(theor_tth), 5)
     diffs: list[float] = []

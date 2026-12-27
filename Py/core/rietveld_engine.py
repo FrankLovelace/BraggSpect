@@ -493,6 +493,14 @@ def refine_candidate(
     if max_net <= 0.0:
         return 999.0, [], [], {"error": "flat spectrum", "fom": 0.0}
 
+    stride = max(1, len(x_exp) // 3000)
+    x_opt = x_exp[::stride]
+    y_opt = y_exp[::stride]
+    x_norm_opt = x_norm[::stride]
+    bg_snip_opt = bg_snip[::stride]
+    y_net_opt = y_net_init[::stride]
+    sqrt_weights_opt = 1.0 / np.sqrt(np.maximum(y_opt, 1.0))
+
     dy = np.diff(y_exp)
     noise_sigma = 1.4826 * float(np.median(np.abs(dy - np.median(dy)))) / np.sqrt(2.0)
     noise_floor = max(noise_sigma * 3.0, max_net * 0.015)
@@ -530,7 +538,7 @@ def refine_candidate(
             return 999.0, [], [], {"error": "no reflections in scan range", "fom": 0.0}
         w0 = mult0 * _lp_raw(tth0)
 
-    zero_est, scale_est = _estimate_zero_and_scale(x_exp, y_net_init, tth0, w0)
+    zero_est, scale_est = _estimate_zero_and_scale(x_opt, y_net_opt, tth0, w0)
     bg_delta_bound = max(max_net * 0.20, float(np.median(bg_snip)) * 0.40, 15.0)
     scale_hi = max(scale_est * 4.0, max_net * 4.0, 10.0)
 
@@ -550,17 +558,29 @@ def refine_candidate(
             fallback_cache["w"] = m * _lp_raw(t) if len(t) > 0 else np.array([])
         return fallback_cache["tth"], fallback_cache["w"]
 
-    def _eval_full(p: np.ndarray, r_pref: float = 1.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _eval_on_grid(
+        p: np.ndarray,
+        gx: np.ndarray,
+        gx_norm: np.ndarray,
+        gbg: np.ndarray,
+        r_pref: float = 1.0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         cell_vec = p[:n_cell]
         zero, scale, U, V, W, eta = p[n_cell : n_cell + 6]
         bg_delta = p[n_cell + 6 :]
         tth_arr, w_arr = _get_reflections(cell_vec, r_pref)
-        bg_curve = np.maximum(bg_snip + Chebyshev(bg_delta)(x_norm), 0.0)
+        bg_curve = np.maximum(gbg + Chebyshev(bg_delta)(gx_norm), 0.0)
         if len(tth_arr) == 0:
-            return bg_curve, np.zeros_like(x_exp), bg_curve
-        y_sim, _ = _build_unscaled_pattern(x_exp, tth_arr, w_arr, zero, U, V, W, eta)
+            return bg_curve, np.zeros_like(gx), bg_curve
+        y_sim, _ = _build_unscaled_pattern(gx, tth_arr, w_arr, zero, U, V, W, eta)
         y_sig = y_sim * scale
         return y_sig + bg_curve, y_sig, bg_curve
+
+    def _eval_opt(p: np.ndarray, r_pref: float = 1.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        return _eval_on_grid(p, x_opt, x_norm_opt, bg_snip_opt, r_pref)
+
+    def _eval_full(p: np.ndarray, r_pref: float = 1.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        return _eval_on_grid(p, x_exp, x_norm, bg_snip, r_pref)
 
     lo_s1 = [*cell_lo, -0.5, 0.0, 0.0005, *([-bg_delta_bound] * n_bg_terms)]
     hi_s1 = [*cell_hi, 0.5, scale_hi, 0.25, *([bg_delta_bound] * n_bg_terms)]
@@ -571,8 +591,8 @@ def refine_candidate(
             np.array([0.01, -0.01, p_s1[n_cell + 2], 0.35], dtype=np.float64),
             p_s1[n_cell + 3 :],
         ])
-        y_calc, _, _ = _eval_full(full_p)
-        return (y_exp - y_calc) * sqrt_weights
+        y_calc, _, _ = _eval_opt(full_p)
+        return (y_opt - y_calc) * sqrt_weights_opt
 
     zero_starts = sorted({round(zero_est, 4), 0.0})
     best_s1 = None
@@ -608,8 +628,8 @@ def refine_candidate(
     ])
 
     def _obj_s2(p_s2: np.ndarray) -> np.ndarray:
-        y_calc, _, _ = _eval_full(p_s2)
-        return (y_exp - y_calc) * sqrt_weights
+        y_calc, _, _ = _eval_opt(p_s2)
+        return (y_opt - y_calc) * sqrt_weights_opt
 
     try:
         res_s2 = least_squares(
@@ -620,15 +640,15 @@ def refine_candidate(
         best_p = p0_s2
 
     r_pref_best = 1.0
-    y_fit_arr, y_net_calc, bg_total = _eval_full(best_p, r_pref=1.0)
-    y_net_obs = np.maximum(y_exp - bg_total, 0.0)
+    y_fit_opt, y_net_calc_opt, bg_opt = _eval_opt(best_p, r_pref=1.0)
+    y_net_obs_opt = np.maximum(y_opt - bg_opt, 0.0)
 
-    obs_norm = float(np.linalg.norm(y_net_obs))
-    calc_norm = float(np.linalg.norm(y_net_calc))
-    cos_stage2 = float(np.dot(y_net_obs, y_net_calc) / (obs_norm * calc_norm)) if obs_norm > 0.0 and calc_norm > 0.0 else 0.0
+    obs_norm = float(np.linalg.norm(y_net_obs_opt))
+    calc_norm = float(np.linalg.norm(y_net_calc_opt))
+    cos_stage2 = float(np.dot(y_net_obs_opt, y_net_calc_opt) / (obs_norm * calc_norm)) if obs_norm > 0.0 and calc_norm > 0.0 else 0.0
 
     if has_sf and pref_hkl is not None and cos_stage2 >= 0.65:
-        reg_scale = max(float(np.sqrt(np.sum((y_exp - y_fit_arr) ** 2 * weights))) * 0.15, 1.0)
+        reg_scale = max(float(np.sqrt(np.sum(((y_opt - y_fit_opt) * sqrt_weights_opt) ** 2))) * 0.15, 1.0)
         p0_md = [1.0, float(best_p[n_cell + 1])]
         lo_md = [0.65, 0.0]
         hi_md = [1.55, scale_hi]
@@ -636,24 +656,25 @@ def refine_candidate(
         def _obj_md(p_md: np.ndarray) -> np.ndarray:
             p_try = best_p.copy()
             p_try[n_cell + 1] = p_md[1]
-            yc, _, _ = _eval_full(p_try, r_pref=float(p_md[0]))
-            res_vec = (y_exp - yc) * sqrt_weights
+            yc, _, _ = _eval_opt(p_try, r_pref=float(p_md[0]))
+            res_vec = (y_opt - yc) * sqrt_weights_opt
             return np.append(res_vec, reg_scale * (float(p_md[0]) - 1.0))
 
         try:
             res_md = least_squares(_obj_md, p0_md, bounds=(lo_md, hi_md), method="trf", ftol=1e-4, max_nfev=80)
             p_cand = best_p.copy()
             p_cand[n_cell + 1] = float(res_md.x[1])
-            yc_md, ys_md, bg_md = _eval_full(p_cand, r_pref=float(res_md.x[0]))
-            err_before = float(np.sum((y_exp - y_fit_arr) ** 2 * weights))
-            err_after = float(np.sum((y_exp - yc_md) ** 2 * weights))
+            yc_md, _, _ = _eval_opt(p_cand, r_pref=float(res_md.x[0]))
+            err_before = float(np.sum(((y_opt - y_fit_opt) * sqrt_weights_opt) ** 2))
+            err_after = float(np.sum(((y_opt - yc_md) * sqrt_weights_opt) ** 2))
             if err_after < err_before * 0.96:
                 best_p = p_cand
                 r_pref_best = float(res_md.x[0])
-                y_fit_arr, y_net_calc, bg_total = yc_md, ys_md, bg_md
-                y_net_obs = np.maximum(y_exp - bg_total, 0.0)
         except Exception:
             pass
+
+    y_fit_arr, y_net_calc, bg_total = _eval_full(best_p, r_pref=r_pref_best)
+    y_net_obs = np.maximum(y_exp - bg_total, 0.0)
 
     residuals_raw = y_exp - y_fit_arr
     r_wp = float(np.sqrt(np.sum(weights * residuals_raw**2) / weighted_y2_sum) * 100.0)

@@ -129,6 +129,25 @@ def _extract_lattice(candidate: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _prefetch_with_fallbacks(candidate_dicts: list[dict[str, Any]]) -> None:
+    fetched = prefetch_cifs([c["id"] for c in candidate_dicts if c.get("id") is not None])
+    fallback_ids: list[int] = []
+    for c in candidate_dicts:
+        cid = c.get("id")
+        if cid is not None and not fetched.get(int(cid), False):
+            for vid in (c.get("variant_ids") or c.get("variantIds") or [])[:2]:
+                fallback_ids.append(vid)
+    if fallback_ids:
+        fb_fetched = prefetch_cifs(fallback_ids)
+        for c in candidate_dicts:
+            cid = c.get("id")
+            if cid is not None and not fetched.get(int(cid), False):
+                for vid in (c.get("variant_ids") or c.get("variantIds") or [])[:2]:
+                    if fb_fetched.get(int(vid), False):
+                        c["id"] = int(vid)
+                        break
+
+
 def _refine_single_candidate(
     payload: tuple[dict[str, Any], np.ndarray, np.ndarray, float, bool]
 ) -> dict[str, Any] | None:
@@ -341,7 +360,7 @@ def rietveld_pruning(data: RietveldPruningRequest):
         return {"decision": decision, "candidates": []}
 
     if data.use_cif:
-        prefetch_cifs([c["id"] for c in candidate_dicts if c.get("id") is not None])
+        _prefetch_with_fallbacks(candidate_dicts)
 
     tasks = [(c, x_exp, y_exp, wl, data.use_cif) for c in candidate_dicts]
 
@@ -392,7 +411,7 @@ def rietveld_multiphase(data: MultiphaseRequest):
     candidate_dicts = [c.model_dump() for c in data.candidates]
 
     if data.use_cif:
-        prefetch_cifs([c["id"] for c in candidate_dicts if c.get("id") is not None])
+        _prefetch_with_fallbacks(candidate_dicts)
 
     return refine_multiphase(
         x_exp,

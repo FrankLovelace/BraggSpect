@@ -5,6 +5,7 @@ import io
 import logging
 import os
 from pathlib import Path
+import time
 from typing import Any
 import warnings
 
@@ -33,22 +34,28 @@ def _cache_path(cod_id: int) -> Path:
     return CIF_CACHE_DIR / f"{cod_id}.cif"
 
 
-def _download_cif(cid: int, client: httpx.Client) -> str | None:
-    try:
-        resp = client.get(COD_CIF_URL.format(cod_id=cid))
-        if resp.status_code != 200 or not resp.text.strip():
-            return None
-        cached = _cache_path(cid)
-        CIF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp_path = cached.with_suffix(f".{os.getpid()}.tmp")
-        tmp_path.write_text(resp.text, encoding="utf-8")
-        os.replace(tmp_path, cached)
-        return resp.text
-    except Exception:
-        return None
+def _download_cif(cid: int, client: httpx.Client, retries: int = 3) -> str | None:
+    url = COD_CIF_URL.format(cod_id=cid)
+    for attempt in range(retries):
+        try:
+            resp = client.get(url)
+            if resp.status_code == 200 and resp.text.strip():
+                cached = _cache_path(cid)
+                CIF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                tmp_path = cached.with_suffix(f".{os.getpid()}.{attempt}.tmp")
+                tmp_path.write_text(resp.text, encoding="utf-8")
+                os.replace(tmp_path, cached)
+                return resp.text
+            if resp.status_code in (404, 410):
+                return None
+        except Exception:
+            pass
+        if attempt + 1 < retries:
+            time.sleep(0.5 * (2**attempt))
+    return None
 
 
-def get_cif_text(cod_id: int, allow_download: bool = True, timeout: float = 12.0) -> str | None:
+def get_cif_text(cod_id: int, allow_download: bool = True, timeout: float = 15.0) -> str | None:
     try:
         cid = int(cod_id)
     except (TypeError, ValueError):
@@ -71,7 +78,7 @@ def get_cif_text(cod_id: int, allow_download: bool = True, timeout: float = 12.0
         return _download_cif(cid, client)
 
 
-def prefetch_cifs(cod_ids: list[int], max_workers: int = 4) -> dict[int, bool]:
+def prefetch_cifs(cod_ids: list[int], max_workers: int = 2) -> dict[int, bool]:
     unique_ids: list[int] = []
     seen: set[int] = set()
     for raw_id in cod_ids:
@@ -93,7 +100,7 @@ def prefetch_cifs(cod_ids: list[int], max_workers: int = 4) -> dict[int, bool]:
 
     workers = min(max_workers, len(missing))
     limits = httpx.Limits(max_connections=workers, max_keepalive_connections=workers)
-    with httpx.Client(timeout=12.0, follow_redirects=True, headers=HTTP_HEADERS, limits=limits) as client:
+    with httpx.Client(timeout=15.0, follow_redirects=True, headers=HTTP_HEADERS, limits=limits) as client:
         def _fetch(cid: int) -> tuple[int, bool]:
             return cid, _download_cif(cid, client) is not None
 
