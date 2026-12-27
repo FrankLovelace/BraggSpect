@@ -3,6 +3,7 @@ venv/
 .venv/
 Py/venv/
 Py/.venv/
+Py/cif_cache/
 node_modules/
 __pycache__/
 lib/
