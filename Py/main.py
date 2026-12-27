@@ -153,7 +153,7 @@ def process_drx(data: DrxRequest):
     y = np.asarray(data.intensity, dtype=np.float64)
 
     y_final = rachinger_correction(x, y, wl_k1, wl_k2) if not data.is_stripped else y
-    top_peaks = extract_top_peaks(x, y_final, wl_k1, num_peaks=3)
+    top_peaks = extract_top_peaks(x, y_final, wl_k1, num_peaks=9)
 
     return {
         "status": "success",
