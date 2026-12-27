@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
-from typing import Any, List
+from typing import Any, List, Optional
 
 BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
@@ -16,11 +16,18 @@ from fastapi.middleware.cors import CORSMiddleware
 import numpy as np
 from pydantic import BaseModel, ConfigDict
 
+from core.cif_loader import prefetch_cifs
 from core.constants import ANODES
 from core.death_match import run_adaptive_death_match
+from core.decision import (
+    collapse_defect_variants,
+    compute_residual_spectrum,
+    evaluate_decision,
+    filter_by_elements,
+)
 from core.dedup import deduplicate_by_cell
 from core.hanawalt import extract_top_peaks
-from core.rietveld_engine import refine_candidate
+from core.rietveld_engine import refine_candidate, refine_multiphase
 from core.scoring import calculate_fast_match
 from core.stripping import rachinger_correction
 
@@ -59,6 +66,9 @@ class PipelineRequest(BaseModel):
     x: List[float]
     y: List[float]
     anode: str
+    required_elements: Optional[List[str]] = None
+    excluded_elements: Optional[List[str]] = None
+    allowed_elements: Optional[List[str]] = None
 
 
 class SimulationRequest(BaseModel):
@@ -77,6 +87,25 @@ class RietveldPruningRequest(BaseModel):
     y: List[float]
     candidates: List[CandidateInput]
     anode: str = "Cu"
+    required_elements: Optional[List[str]] = None
+    excluded_elements: Optional[List[str]] = None
+    allowed_elements: Optional[List[str]] = None
+    use_cif: bool = True
+
+
+class ResidualRequest(BaseModel):
+    x: List[float]
+    y: List[float]
+    refined_y: List[float]
+    anode: str = "Cu"
+
+
+class MultiphaseRequest(BaseModel):
+    x: List[float]
+    y: List[float]
+    candidates: List[CandidateInput]
+    anode: str = "Cu"
+    use_cif: bool = True
 
 
 def _open_db_readonly() -> sqlite3.Connection:
@@ -96,14 +125,25 @@ def _extract_lattice(candidate: dict[str, Any]) -> dict[str, Any]:
         "alpha": candidate.get("alpha") or candidate.get("Alpha") or 90.0,
         "beta": candidate.get("beta") or candidate.get("Beta") or 90.0,
         "gamma": candidate.get("gamma") or candidate.get("Gamma") or 90.0,
+        "space_group": candidate.get("spaceGroup") or candidate.get("space_group") or "",
     }
 
 
-def _refine_single_candidate(payload: tuple[dict[str, Any], np.ndarray, np.ndarray, float]) -> dict[str, Any] | None:
-    candidate, x_exp, y_exp, wl = payload
+def _refine_single_candidate(
+    payload: tuple[dict[str, Any], np.ndarray, np.ndarray, float, bool]
+) -> dict[str, Any] | None:
+    candidate, x_exp, y_exp, wl, use_cif = payload
     try:
         lattice = _extract_lattice(candidate)
-        r_wp, y_fit, _, stats = refine_candidate(x_exp, y_exp, lattice, wl)
+        cid = candidate.get("id") if use_cif else None
+        r_wp, y_fit, _, stats = refine_candidate(
+            x_exp,
+            y_exp,
+            lattice,
+            wl,
+            cod_id=cid,
+            allow_cif_download=False,
+        )
         if r_wp >= 999.0:
             return None
         return {
@@ -112,6 +152,11 @@ def _refine_single_candidate(payload: tuple[dict[str, Any], np.ndarray, np.ndarr
             "matchScore": stats["fom"],
             "gof": stats["gof"],
             "r_wp": stats["r_wp"],
+            "r_wp_net": stats["r_wp_net"],
+            "space_group": stats["space_group"] or candidate.get("spaceGroup") or "",
+            "crystal_system": stats["crystal_system"],
+            "has_structure_factors": stats["has_structure_factors"],
+            "refined_cell": stats["cell"],
             "refined_y": y_fit,
             "is_refined": True,
             "details": {
@@ -119,6 +164,15 @@ def _refine_single_candidate(payload: tuple[dict[str, Any], np.ndarray, np.ndarr
                 "density_penalty": stats["density_penalty"],
                 "n_theor": stats["n_theor_peaks"],
                 "zero_shift": stats["zero_shift"],
+                "r_wp_net": stats["r_wp_net"],
+                "profile_r2": stats["profile_r2"],
+                "profile_cosine": stats["profile_cosine"],
+                "exp_coverage": stats["exp_coverage"],
+                "ghost_fraction": stats["ghost_fraction"],
+                "r_pref": stats["r_pref"],
+                "has_structure_factors": stats["has_structure_factors"],
+                "crystal_system": stats["crystal_system"],
+                "space_group": stats["space_group"],
             },
         }
     except Exception:
@@ -207,7 +261,12 @@ def pipeline_score(data: PipelineRequest):
     except sqlite3.Error as exc:
         raise HTTPException(status_code=500, detail=f"SQLite error: {exc}") from exc
 
-    candidate_list = list(candidates_dict.values())
+    candidate_list = filter_by_elements(
+        list(candidates_dict.values()),
+        required_elements=data.required_elements,
+        excluded_elements=data.excluded_elements,
+        allowed_elements=data.allowed_elements,
+    )
     total_input = len(candidate_list)
 
     x_exp = np.asarray(data.x, dtype=np.float64)
@@ -263,15 +322,28 @@ def simulate_peaks(data: SimulationRequest):
 def rietveld_pruning(data: RietveldPruningRequest):
     if len(data.x) == 0 or len(data.x) != len(data.y):
         raise HTTPException(status_code=400, detail="Vectores x e y inválidos")
-    if not data.candidates:
-        return []
 
     x_exp = np.asarray(data.x, dtype=np.float64)
     y_exp = np.asarray(data.y, dtype=np.float64)
     wl = ANODES.get(data.anode, ANODES["Cu"])["ka1"]
 
-    candidate_dicts = deduplicate_by_cell([c.model_dump() for c in data.candidates])
-    tasks = [(c, x_exp, y_exp, wl) for c in candidate_dicts]
+    raw_dicts = [c.model_dump() for c in data.candidates]
+    filtered = filter_by_elements(
+        raw_dicts,
+        required_elements=data.required_elements,
+        excluded_elements=data.excluded_elements,
+        allowed_elements=data.allowed_elements,
+    )
+    candidate_dicts = deduplicate_by_cell(filtered)
+
+    if not candidate_dicts:
+        decision = evaluate_decision([], x_exp, y_exp, wl)
+        return {"decision": decision, "candidates": []}
+
+    if data.use_cif:
+        prefetch_cifs([c["id"] for c in candidate_dicts if c.get("id") is not None])
+
+    tasks = [(c, x_exp, y_exp, wl, data.use_cif) for c in candidate_dicts]
 
     if len(tasks) == 1:
         raw_results = [_refine_single_candidate(tasks[0])]
@@ -280,9 +352,55 @@ def rietveld_pruning(data: RietveldPruningRequest):
         with ProcessPoolExecutor(max_workers=max_workers) as executor:
             raw_results = list(executor.map(_refine_single_candidate, tasks))
 
-    refined_results = [r for r in raw_results if r is not None]
-    refined_results.sort(key=lambda item: item["fom"], reverse=True)
-    return refined_results
+    valid_results = [r for r in raw_results if r is not None]
+    refined_results = collapse_defect_variants(valid_results)
+    decision = evaluate_decision(refined_results, x_exp, y_exp, wl)
+
+    return {
+        "decision": decision,
+        "candidates": refined_results,
+    }
+
+
+@app.post("/api/math/residual-peaks")
+def residual_peaks(data: ResidualRequest):
+    if len(data.x) == 0 or len(data.x) != len(data.y) or len(data.x) != len(data.refined_y):
+        raise HTTPException(status_code=400, detail="Vectores x, y y refined_y inválidos")
+
+    wl = ANODES.get(data.anode, ANODES["Cu"])["ka1"]
+    x = np.asarray(data.x, dtype=np.float64)
+    y = np.asarray(data.y, dtype=np.float64)
+    yf = np.asarray(data.refined_y, dtype=np.float64)
+    y_res, peaks = compute_residual_spectrum(x, y, yf, wl)
+
+    return {
+        "residual_y": y_res.tolist(),
+        "residual_peaks": peaks,
+    }
+
+
+@app.post("/api/math/rietveld-multiphase")
+def rietveld_multiphase(data: MultiphaseRequest):
+    if len(data.x) == 0 or len(data.x) != len(data.y):
+        raise HTTPException(status_code=400, detail="Vectores x e y inválidos")
+    if len(data.candidates) < 2:
+        raise HTTPException(status_code=400, detail="Se requieren al menos 2 fases para refinamiento multifase")
+
+    x_exp = np.asarray(data.x, dtype=np.float64)
+    y_exp = np.asarray(data.y, dtype=np.float64)
+    wl = ANODES.get(data.anode, ANODES["Cu"])["ka1"]
+    candidate_dicts = [c.model_dump() for c in data.candidates]
+
+    if data.use_cif:
+        prefetch_cifs([c["id"] for c in candidate_dicts if c.get("id") is not None])
+
+    return refine_multiphase(
+        x_exp,
+        y_exp,
+        candidate_dicts,
+        wl,
+        allow_cif_download=False,
+    )
 
 
 if __name__ == "__main__":
