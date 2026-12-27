@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict
 
 from core.constants import ANODES
 from core.death_match import run_adaptive_death_match
+from core.dedup import deduplicate_by_cell
 from core.hanawalt import extract_top_peaks
 from core.rietveld_engine import refine_candidate
 from core.scoring import calculate_fast_match
@@ -175,16 +176,31 @@ def pipeline_score(data: PipelineRequest):
 
     try:
         with _open_db_readonly() as conn:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(materials)").fetchall()}
+            has_sg = "space_group" in cols
+            sg_select = ", m.space_group" if has_sg else ""
             for start in range(0, len(unique_ids), chunk_size):
                 batch = unique_ids[start:start + chunk_size]
                 placeholders = ",".join(["?"] * len(batch))
-                query = f"SELECT cod_id, d_spacing, intensity FROM hanawalt_peaks WHERE cod_id IN ({placeholders})"
-                for cid, d, intensity in conn.execute(query, batch):
+                query = (
+                    f"SELECT p.cod_id, p.d_spacing, p.intensity, m.formula{sg_select} "
+                    f"FROM hanawalt_peaks p LEFT JOIN materials m ON p.cod_id = m.cod_id "
+                    f"WHERE p.cod_id IN ({placeholders})"
+                )
+                for row in conn.execute(query, batch):
+                    cid = int(row[0])
                     if cid not in candidates_dict:
-                        candidates_dict[cid] = {"id": cid, "theoreticalPeaks": []}
+                        entry: dict[str, Any] = {
+                            "id": cid,
+                            "formula": row[3] or "",
+                            "theoreticalPeaks": [],
+                        }
+                        if has_sg and row[4]:
+                            entry["spaceGroup"] = str(row[4])
+                        candidates_dict[cid] = entry
                     candidates_dict[cid]["theoreticalPeaks"].append({
-                        "d_spacing": float(d),
-                        "intensity": float(intensity),
+                        "d_spacing": float(row[1]),
+                        "intensity": float(row[2]),
                     })
     except HTTPException:
         raise
@@ -196,13 +212,10 @@ def pipeline_score(data: PipelineRequest):
 
     x_exp = np.asarray(data.x, dtype=np.float64)
     y_exp = np.asarray(data.y, dtype=np.float64)
-    y_min = float(np.min(y_exp))
-    y_max = float(np.max(y_exp))
-    y_norm = (y_exp - y_min) / (y_max - y_min) if y_max > y_min else y_exp
     wl = ANODES.get(data.anode, ANODES["Cu"])["ka1"]
 
     if total_input > 40:
-        survivors = run_adaptive_death_match(x_exp, y_norm, candidate_list, wl, target_k=40)
+        survivors = run_adaptive_death_match(x_exp, y_exp, candidate_list, wl, target_k=40)
         mode = "ADAPTIVE_DEATH_MATCH"
     else:
         survivors = calculate_fast_match(x_exp, y_exp, candidate_list, wl)
@@ -257,7 +270,7 @@ def rietveld_pruning(data: RietveldPruningRequest):
     y_exp = np.asarray(data.y, dtype=np.float64)
     wl = ANODES.get(data.anode, ANODES["Cu"])["ka1"]
 
-    candidate_dicts = [c.model_dump() for c in data.candidates]
+    candidate_dicts = deduplicate_by_cell([c.model_dump() for c in data.candidates])
     tasks = [(c, x_exp, y_exp, wl) for c in candidate_dicts]
 
     if len(tasks) == 1:
