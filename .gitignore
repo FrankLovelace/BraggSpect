@@ -1,4 +1,10 @@
 venv_hpc/
+venv/
+.venv/
+Py/venv/
+Py/.venv/
 node_modules/
 __pycache__/
 lib/
+*.db-wal
+*.db-shm
