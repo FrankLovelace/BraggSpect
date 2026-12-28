@@ -1,4 +1,3 @@
-/** @type {import('tailwindcss').Config} */
 module.exports = {
   content: [
     "./index.html",
@@ -6,11 +5,17 @@ module.exports = {
   ],
   theme: {
     extend: {
-      colors: {
-        'drx-dark': '#0f172a',
-        'drx-accent': '#38bdf8'
-      }
+      fontFamily: {
+        sans: ['"IBM Plex Sans"', 'system-ui', '-apple-system', 'BlinkMacSystemFont', 'sans-serif'],
+        mono: ['"IBM Plex Mono"', 'ui-monospace', 'SFMono-Regular', 'Menlo', 'monospace'],
+      },
+      borderRadius: {
+        none: '0px',
+        sm: '2px',
+        DEFAULT: '2px',
+        md: '4px',
+      },
     },
   },
   plugins: [],
-}
+};
