@@ -11,12 +11,13 @@ Estacion analitica de difraccion de rayos X en polvo (XRD) para preprocesamiento
 3. [Aceleracion por Hardware](#aceleracion-por-hardware)
 4. [Requisitos Previos](#requisitos-previos)
 5. [Instalacion](#instalacion)
-6. [Ejecucion](#ejecucion)
-7. [Reconstruccion del Indice COD](#reconstruccion-del-indice-cod)
-8. [Referencia de API HTTP](#referencia-de-api-http)
-9. [Variables de Entorno](#variables-de-entorno)
-10. [Estructura del Proyecto](#estructura-del-proyecto)
-11. [Licencia](#licencia)
+6. [Ejecucion Local](#ejecucion)
+7. [Ejecucion con Contenedores (Podman)](#ejecucion-con-contenedores-podman)
+8. [Reconstruccion del Indice COD](#reconstruccion-del-indice-cod)
+9. [Referencia de API HTTP](#referencia-de-api-http)
+10. [Variables de Entorno](#variables-de-entorno)
+11. [Estructura del Proyecto](#estructura-del-proyecto)
+12. [Licencia](#licencia)
 
 ---
 
@@ -218,6 +219,79 @@ Una vez iniciados los tres servicios, abra `http://localhost:5173` en el navegad
 
 ---
 
+## Ejecucion con Contenedores (Podman)
+
+BraggSpect incluye definiciones OCI nativas (`Py/Containerfile`, `Cs/Api/Containerfile`, `web/Containerfile`), proxy inverso Nginx en un solo puerto (`http://localhost:8080`), `compose.yml` (con politica `restart: "no"`) y el script `podman.sh` para ejecucion bajo demanda sin dejar servicios en segundo plano.
+
+### Linux (Podman CLI directo, sin `podman-compose`)
+
+Construir las imagenes (no inicia ningun contenedor):
+
+```bash
+chmod +x podman.sh
+./podman.sh build
+```
+
+Iniciar en primer plano (al pulsar `Ctrl+C` detiene y elimina los 3 contenedores automaticamente):
+
+```bash
+./podman.sh up
+```
+
+Variantes con GPU o espejo local de CIFs:
+
+```bash
+./podman.sh build --cuda
+./podman.sh up --cuda
+
+./podman.sh build --rocm
+./podman.sh up --rocm
+
+./podman.sh up --port 8080 --with-local-cifs
+```
+
+Detener explicitamente y verificar estado:
+
+```bash
+./podman.sh down
+./podman.sh status
+```
+
+### Windows 11 o Linux con Podman Desktop / `podman compose`
+
+Requisitos: **Podman Desktop** (con Podman Machine / WSL2) y `Py/HanawaltIndex.db` presente en el repositorio.
+
+Solo construir imagenes (sin iniciar contenedores):
+
+```bash
+podman compose -f compose.yml build
+```
+
+Iniciar bajo demanda en primer plano (`Ctrl+C` detiene los contenedores; `restart: "no"` impide reinicios automaticos):
+
+```bash
+podman compose -f compose.yml up
+```
+
+Con aceleracion NVIDIA CUDA (requiere CDI `nvidia.com/gpu=all` configurado en WSL2/Linux):
+
+```bash
+podman compose -f compose.yml -f compose.cuda.yml up --build
+```
+
+Detener y limpiar contenedores y red:
+
+```bash
+podman compose -f compose.yml down
+```
+
+Notas operativas:
+- `Py/HanawaltIndex.db` se monta en modo solo lectura (`/data/HanawaltIndex.db:ro,z`) y no se copia dentro de las imagenes.
+- Los archivos `.cif` descargados bajo demanda se conservan en el volumen nombrado `cif_cache`.
+- En Windows 11 con GPU AMD o Intel, el backend corre en CPU dentro del contenedor mientras el navegador del host ejecuta el motor Rietveld **WebGPU (WGSL)** directamente sobre DirectX 12.
+
+---
+
 ## Reconstruccion del Indice COD
 
 El script `Py/tools/indexer.py` calcula los patrones teoricos (factores de dispersion atomica De Graef-McHenry y multiplicidad) a partir de un espejo local de archivos `.cif` de la COD y construye `HanawaltIndex.db` con `k` picos por fase, metadatos de celda, grupo espacial e indice parcial `idx_d_top5`.
@@ -285,21 +359,31 @@ Despues de regenerar el indice, copie `Py/HanawaltIndex.db` a `Cs/Api/HanawaltIn
 | `CORS_ORIGINS` | `Py/` | `http://localhost:5173,...` | Lista separada por comas de origenes permitidos por CORS. |
 | `PYTHON_ENGINE_URL` | `Cs/Api/` | `http://localhost:8000` | URL base del motor FastAPI consumido por el gateway C#. |
 
+| `VITE_PY_API_URL` | `web/` | `http://localhost:8000` | URL base del motor Python en tiempo de compilacion (`""` para usar proxy inverso Nginx). |
+| `VITE_CS_API_URL` | `web/` | `http://localhost:7071` | URL base del gateway C# en tiempo de compilacion (`""` para usar proxy inverso Nginx). |
+| `BRAGGSPECT_PORT` | `compose.yml` | `8080` | Puerto local publicado por el contenedor Nginx en modo Podman Compose. |
+| `TORCH_BACKEND` | `compose.yml` | `cpu` | Variante de PyTorch al construir `Py/Containerfile` (`cpu`, `cuda`, `rocm`). |
+
 ---
 
 ## Estructura del Proyecto
 
 ```text
 BraggSpect/
-├── start.sh                     Script de inicio simultaneo de los 3 servicios
+├── start.sh                     Script de inicio local en 3 terminales (--safe-npm, --tmux, --inline)
+├── podman.sh                    Orquestador OCI directo con Podman (build, up, down, status)
+├── compose.yml                  Definicion multi-contenedor para Podman Compose / Podman Desktop
+├── compose.cuda.yml             Override opcional con GPU NVIDIA (CDI) para Podman Compose
 ├── README.md                    Documentacion tecnica del proyecto
 ├── LICENSE                      Licencia Apache 2.0
 ├── Cs/Api/
+│   ├── Containerfile            Imagen multi-etapa .NET 8 / Azure Functions v4
 │   ├── Functions/               Endpoints HTTP (UploadFile, SearchHanawalt, SearchCod)
 │   ├── Models/                  Modelos de transferencia (CodResult, DrxDisplayData)
 │   ├── Parsers/                 Lectores de archivos experimentales CSV/TXT
 │   └── Services/                Acceso a SQLite Hanawalt y catalogo COD
 ├── Py/
+│   ├── Containerfile            Imagen Python 3.12 + uv (TORCH_BACKEND=cpu|cuda|rocm)
 │   ├── main.py                  Aplicacion FastAPI y definicion de endpoints
 │   ├── pyproject.toml           Dependencias del motor Python (uv)
 │   ├── core/
@@ -316,11 +400,13 @@ BraggSpect/
 │   └── tools/
 │       └── indexer.py           Indexador masivo de archivos CIF COD (--cpu/--gpu/--cuda/--rocm)
 ├── web/
+│   ├── Containerfile            Imagen multi-etapa Node 22 + Nginx unprivileged (puerto 8080)
+│   ├── nginx.conf               Proxy inverso (/api/math/ -> py, /api/ -> cs-api, SPA fallback)
 │   └── src/
 │       ├── App.vue              Shell principal (barra superior, rail y telemetria)
 │       ├── style.css            Tokens de diseño Carbon (tema claro y oscuro)
 │       ├── components/          XrDChart.vue (curva residual, escala sqrt/log, PNG), FormulaText.vue
-│       ├── utils/               webgpuRietveld.ts (compute shader WGSL), theme.ts, formatters.ts
+│       ├── utils/               api.ts, webgpuRietveld.ts (shader WGSL), theme.ts, formatters.ts
 │       └── views/               Workflow.vue, Analysis.vue, Candidates.vue, CodSearch.vue
 └── test_files/                  Difractogramas experimentales de referencia y validacion externa
 ```

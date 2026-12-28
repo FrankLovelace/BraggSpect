@@ -1,0 +1,7 @@
+services:
+  py:
+    build:
+      args:
+        TORCH_BACKEND: cuda
+    devices:
+      - nvidia.com/gpu=all

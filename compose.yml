@@ -1,0 +1,60 @@
+name: braggspect
+
+services:
+  py:
+    build:
+      context: ./Py
+      dockerfile: Containerfile
+      args:
+        TORCH_BACKEND: ${TORCH_BACKEND:-cpu}
+    image: localhost/braggspect-py:latest
+    restart: "no"
+    environment:
+      HANAWALT_DB_PATH: /data/HanawaltIndex.db
+      CIF_ROOT: /data/cod_cifs
+      CORS_ORIGINS: http://localhost:8080,http://127.0.0.1:8080
+    volumes:
+      - ./Py/HanawaltIndex.db:/data/HanawaltIndex.db:ro,z
+      - cif_cache:/app/cif_cache
+    networks:
+      - braggspect
+
+  cs-api:
+    build:
+      context: ./Cs/Api
+      dockerfile: Containerfile
+    image: localhost/braggspect-cs:latest
+    restart: "no"
+    depends_on:
+      - py
+    environment:
+      PYTHON_ENGINE_URL: http://py:8000
+      HANAWALT_DB_PATH: /data/HanawaltIndex.db
+    volumes:
+      - ./Py/HanawaltIndex.db:/data/HanawaltIndex.db:ro,z
+    networks:
+      - braggspect
+
+  web:
+    build:
+      context: ./web
+      dockerfile: Containerfile
+      args:
+        VITE_PY_API_URL: ""
+        VITE_CS_API_URL: ""
+    image: localhost/braggspect-web:latest
+    restart: "no"
+    depends_on:
+      - py
+      - cs-api
+    ports:
+      - "127.0.0.1:${BRAGGSPECT_PORT:-8080}:8080"
+    networks:
+      - braggspect
+
+networks:
+  braggspect:
+    driver: bridge
+
+volumes:
+  cif_cache:

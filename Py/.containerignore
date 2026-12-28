@@ -1,0 +1,9 @@
+.venv
+SVN
+cif_cache
+*.db
+*.db-wal
+*.db-shm
+__pycache__
+*.pyc
+tools
