@@ -73,10 +73,48 @@ def normalize_formula(formula: str | None) -> str:
     return "".join(parts)
 
 
+_ENANTIOMORPH_MAP = {
+    "p41": "p41/43",
+    "p43": "p41/43",
+    "p4122": "p4122/4322",
+    "p4322": "p4122/4322",
+    "p41212": "p41212/43212",
+    "p43212": "p41212/43212",
+    "p31": "p31/32",
+    "p32": "p31/32",
+    "p3112": "p3112/3212",
+    "p3212": "p3112/3212",
+    "p3121": "p3121/3221",
+    "p3221": "p3121/3221",
+    "p61": "p61/65",
+    "p65": "p61/65",
+    "p62": "p62/64",
+    "p64": "p62/64",
+    "p6122": "p6122/6522",
+    "p6522": "p6122/6522",
+    "p6222": "p6222/6422",
+    "p6422": "p6222/6422",
+    "p4132": "p4132/4332",
+    "p4332": "p4132/4332",
+}
+
+
 def _normalize_sg(sg: str | None) -> str:
     if not sg:
         return ""
-    return re.sub(r"\s+", "", str(sg)).lower()
+    cleaned = re.sub(r"\([^)]*\)", "", str(sg))
+    cleaned = cleaned.split(":")[0]
+    cleaned = re.sub(r"\s+[sz]\s*$", "", cleaned.strip(), flags=re.IGNORECASE)
+    cleaned = re.sub(r"[\s_]+", "", cleaned).lower()
+    return _ENANTIOMORPH_MAP.get(cleaned, cleaned)
+
+
+def _sg_compatible(sg_a: str, sg_b: str) -> bool:
+    if not sg_a or not sg_b:
+        return True
+    if sg_a == sg_b:
+        return True
+    return sg_a == "p1" or sg_b == "p1"
 
 
 def _extract_top_d(candidate: dict[str, Any], k: int = 5) -> list[float]:
@@ -139,10 +177,12 @@ def deduplicate_by_peaks(
         if formula_key:
             for cl_idx in by_formula[formula_key]:
                 cl = clusters[cl_idx]
-                if sg_key and cl["sg_key"] and sg_key != cl["sg_key"]:
+                if not _sg_compatible(sg_key, cl["sg_key"]):
                     continue
                 if _peaks_similar(d_list, cl["d_list"], rel_d_tol):
                     matched_idx = cl_idx
+                    if cl["sg_key"] == "p1" and sg_key and sg_key != "p1":
+                        cl["sg_key"] = sg_key
                     break
 
         if matched_idx >= 0:
@@ -229,10 +269,12 @@ def deduplicate_by_cell(
         if formula_key and cell is not None:
             for cl_idx in by_formula[formula_key]:
                 cl = clusters[cl_idx]
-                if sg_key and cl["sg_key"] and sg_key != cl["sg_key"]:
+                if not _sg_compatible(sg_key, cl["sg_key"]):
                     continue
                 if _cells_similar(cell, cl["cell"], cell_rel_tol, angle_tol):
                     matched_idx = cl_idx
+                    if cl["sg_key"] == "p1" and sg_key and sg_key != "p1":
+                        cl["sg_key"] = sg_key
                     break
 
         if matched_idx >= 0:

@@ -4,6 +4,7 @@ import re
 from typing import Any
 import numpy as np
 
+from core.dedup import _normalize_sg, _sg_compatible
 from core.hanawalt import extract_all_peaks
 from core.stripping import estimate_background
 
@@ -65,9 +66,7 @@ def filter_by_elements(
 
 
 def _norm_sg(sg: str | None) -> str:
-    if not sg:
-        return ""
-    return re.sub(r"\s+", "", str(sg)).lower()
+    return _normalize_sg(sg)
 
 
 def _cells_close(cell_a: dict[str, Any] | None, cell_b: dict[str, Any] | None, rel_tol: float = 0.015) -> bool:
@@ -123,7 +122,7 @@ def collapse_defect_variants(candidates: list[dict[str, Any]]) -> list[dict[str,
                 rep_cell = rep.get("refined_cell") or rep.get("details", {}).get("cell") or {
                     "a": rep.get("a"), "b": rep.get("b"), "c": rep.get("c")
                 }
-                if elems == rep_elems and sg == rep_sg and _cells_close(cell, rep_cell):
+                if elems == rep_elems and _sg_compatible(sg, rep_sg) and _cells_close(cell, rep_cell):
                     rep["cluster_size"] = int(rep.get("cluster_size") or 1) + int(c.get("cluster_size") or 1)
                     variants = list(rep.get("variant_ids") or [])
                     cid = c.get("id")
