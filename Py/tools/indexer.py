@@ -7,6 +7,7 @@ import logging
 import multiprocessing as mp
 import os
 from pathlib import Path
+import re
 import sqlite3
 import sys
 import warnings
@@ -26,6 +27,29 @@ DEFAULT_CIF_ROOT = os.environ.get("CIF_ROOT", str(BASE_DIR / "SVN" / "cod_cifs")
 DEFAULT_DB_PATH = os.environ.get("HANAWALT_DB_PATH", str(BASE_DIR / "HanawaltIndex.db"))
 FAILED_LOG_PATH = str(Path(__file__).resolve().parent / "failed_cifs.json")
 WAVELENGTH_CU_KA1 = 1.54060
+
+_SG_RE = re.compile(
+    r"(?:_space_group_name_H-M_alt|_symmetry_space_group_name_H-M)\s+['\"]?([^'\"\r\n]+)['\"]?",
+    re.IGNORECASE,
+)
+_NAME_RE = re.compile(
+    r"(?:_chemical_name_mineral|_chemical_name_common)\s+['\"]?([^'\"\r\n;]+)['\"]?",
+    re.IGNORECASE,
+)
+
+_WORKER_SYM_MAP: dict[str, int] = {}
+
+
+def _init_gpu_parser(sym_map: dict[str, int]) -> None:
+    global _WORKER_SYM_MAP
+    _WORKER_SYM_MAP = sym_map
+    warnings.filterwarnings("ignore")
+    logging.getLogger("pymatgen").setLevel(logging.CRITICAL)
+
+
+def _init_cpu_worker() -> None:
+    warnings.filterwarnings("ignore")
+    logging.getLogger("pymatgen").setLevel(logging.CRITICAL)
 
 
 def get_path_for_id(cif_root: str, cod_id: int) -> str:
@@ -106,11 +130,25 @@ def fetch_cod_names() -> dict[int, str]:
         return {}
 
 
-def _extract_struct_meta(struct) -> tuple[str, str, tuple[float, float, float, float, float, float]]:
-    try:
-        sg_symbol = SpacegroupAnalyzer(struct, symprec=0.1).get_space_group_symbol()
-    except Exception:
-        sg_symbol = ""
+def _extract_header_meta(content: str) -> tuple[str, str]:
+    sg_m = _SG_RE.search(content)
+    sg = sg_m.group(1).strip() if sg_m else ""
+    if sg in ("?", "."):
+        sg = ""
+    nm_m = _NAME_RE.search(content)
+    nm = nm_m.group(1).strip() if nm_m else ""
+    if nm in ("?", "."):
+        nm = ""
+    return sg, nm
+
+
+def _extract_struct_meta(struct, content: str) -> tuple[str, str, str, tuple[float, float, float, float, float, float]]:
+    sg_symbol, cif_name = _extract_header_meta(content)
+    if not sg_symbol and len(struct) <= 200:
+        try:
+            sg_symbol = SpacegroupAnalyzer(struct, symprec=0.1).get_space_group_symbol()
+        except Exception:
+            sg_symbol = ""
     lat = struct.lattice
     cell = (
         round(float(lat.a), 5),
@@ -120,14 +158,11 @@ def _extract_struct_meta(struct) -> tuple[str, str, tuple[float, float, float, f
         round(float(lat.beta), 3),
         round(float(lat.gamma), 3),
     )
-    return struct.composition.reduced_formula, sg_symbol, cell
+    return struct.composition.reduced_formula, cif_name, sg_symbol, cell
 
 
 def _cpu_worker(task: tuple[int, str, int, float]) -> dict:
     cod_id, path, max_peaks, tth_max = task
-    warnings.filterwarnings("ignore")
-    logging.getLogger("pymatgen").setLevel(logging.CRITICAL)
-
     if not os.path.exists(path):
         return {"status": "error", "id": cod_id, "reason": "File not found"}
 
@@ -153,11 +188,12 @@ def _cpu_worker(task: tuple[int, str, int, float]) -> dict:
             sel = valid_indices[idx[rank_i]]
             top_peaks.append((round(float(pattern.d_hkls[sel]), 4), round(float(pattern.y[sel]), 1), rank_i + 1))
 
-        formula, sg_symbol, cell = _extract_struct_meta(struct)
+        formula, cif_name, sg_symbol, cell = _extract_struct_meta(struct, content)
         return {
             "status": "success",
             "id": cod_id,
             "formula": formula,
+            "name": cif_name,
             "space_group": sg_symbol,
             "cell": cell,
             "n_peaks_90": n_peaks_90,
@@ -167,11 +203,8 @@ def _cpu_worker(task: tuple[int, str, int, float]) -> dict:
         return {"status": "error", "id": cod_id, "reason": f"Parse Error: {str(exc)[:100]}"}
 
 
-def _parse_for_gpu(task: tuple[int, str, dict[str, int]]) -> dict:
-    cod_id, path, sym_map = task
-    warnings.filterwarnings("ignore")
-    logging.getLogger("pymatgen").setLevel(logging.CRITICAL)
-
+def _parse_for_gpu(task: tuple[int, str]) -> dict:
+    cod_id, path = task
     if not os.path.exists(path):
         return {"status": "error", "id": cod_id, "reason": "File not found"}
 
@@ -187,6 +220,7 @@ def _parse_for_gpu(task: tuple[int, str, dict[str, int]]) -> dict:
         coords_list = []
         z_list = []
         occ_list = []
+        sym_map = _WORKER_SYM_MAP
         for site in struct:
             fc = site.frac_coords
             for sp, occ in site.species.items():
@@ -205,11 +239,12 @@ def _parse_for_gpu(task: tuple[int, str, dict[str, int]]) -> dict:
         if not coords_list:
             return {"status": "error", "id": cod_id, "reason": "No valid atomic sites"}
 
-        formula, sg_symbol, cell = _extract_struct_meta(struct)
+        formula, cif_name, sg_symbol, cell = _extract_struct_meta(struct, content)
         return {
             "status": "parsed",
             "id": cod_id,
             "formula": formula,
+            "name": cif_name,
             "space_group": sg_symbol,
             "cell": cell,
             "frac_coords": np.asarray(coords_list, dtype=np.float32),
@@ -262,9 +297,9 @@ def _gpu_compute_xrd(parsed: dict, max_peaks: int, tth_max: float, torch, device
 
             d_min = WAVELENGTH_CU_KA1 / (2.0 * np.sin(np.radians(min(tth_max, 178.0) / 2.0)))
             abc = parsed["abc"]
-            mh = min(int(np.ceil(float(abc[0]) / d_min)) + 1, 28)
-            mk = min(int(np.ceil(float(abc[1]) / d_min)) + 1, 28)
-            ml = min(int(np.ceil(float(abc[2]) / d_min)) + 1, 28)
+            mh = min(int(np.ceil(float(abc[0]) / d_min)) + 1, 26)
+            mk = min(int(np.ceil(float(abc[1]) / d_min)) + 1, 26)
+            ml = min(int(np.ceil(float(abc[2]) / d_min)) + 1, 26)
 
             rh = torch.arange(-mh, mh + 1, device=device)
             rk = torch.arange(-mk, mk + 1, device=device)
@@ -288,8 +323,9 @@ def _gpu_compute_xrd(parsed: dict, max_peaks: int, tth_max: float, torch, device
             z = z_tab[z_indices]
 
             n_hkl = len(hkl)
+            n_atoms = len(z_indices)
             intensities = torch.zeros(n_hkl, device=device, dtype=torch.float32)
-            chunk = 1024
+            chunk = max(64, min(4096, 200000 // max(n_atoms, 1)))
             two_pi = 2.0 * float(np.pi)
 
             for i in range(0, n_hkl, chunk):
@@ -340,6 +376,7 @@ def _gpu_compute_xrd(parsed: dict, max_peaks: int, tth_max: float, torch, device
                 "status": "success",
                 "id": parsed["id"],
                 "formula": parsed["formula"],
+                "name": parsed["name"],
                 "space_group": parsed["space_group"],
                 "cell": parsed["cell"],
                 "n_peaks_90": n_peaks_90,
@@ -352,7 +389,7 @@ def _gpu_compute_xrd(parsed: dict, max_peaks: int, tth_max: float, torch, device
 def _write_result(cursor: sqlite3.Cursor, msg: dict, cod_names: dict[int, str]) -> None:
     cid = msg["id"]
     a, b, c, alpha, beta, gamma = msg["cell"]
-    name = cod_names.get(cid, "")
+    name = cod_names.get(cid) or msg.get("name") or ""
     cursor.execute(
         "INSERT OR REPLACE INTO materials "
         "(cod_id, formula, name, space_group, a, b, c, alpha, beta, gamma, n_peaks_90) "
@@ -389,7 +426,7 @@ def main() -> None:
 
     torch_mod = None
     device = None
-    a_tab = b_tab = c_tab = None
+    a_tab = b_tab = z_tab = None
     sym_map: dict[str, int] = {}
 
     if use_gpu:
@@ -401,7 +438,7 @@ def main() -> None:
             else:
                 torch_mod = _torch
                 device = _torch.device("cuda")
-                a_tab, b_tab, c_tab, sym_map = _build_scattering_tables(_torch, device)
+                a_tab, b_tab, z_tab, sym_map = _build_scattering_tables(_torch, device)
                 print(f"Modo GPU activo: {_torch.cuda.get_device_name(0)} | workers CPU parseo: {args.workers}")
         except ImportError:
             print("PyTorch no está instalado en este entorno; cambiando a modo --cpu")
@@ -419,8 +456,8 @@ def main() -> None:
 
     conn = sqlite3.connect(args.db)
     conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA synchronous = NORMAL")
-    conn.execute("PRAGMA cache_size = -100000")
+    conn.execute("PRAGMA synchronous = OFF")
+    conn.execute("PRAGMA cache_size = -200000")
     ensure_schema(conn)
 
     if args.reindex:
@@ -453,21 +490,20 @@ def main() -> None:
     pbar = tqdm(total=total, desc="GPU" if use_gpu else "CPU", unit="mat")
 
     if use_gpu:
-        tasks = [(cid, path, sym_map) for cid, path in pending]
         ctx = mp.get_context("spawn")
-        with ctx.Pool(processes=args.workers) as pool:
-            for parsed in pool.imap_unordered(_parse_for_gpu, tasks, chunksize=16):
+        with ctx.Pool(processes=args.workers, initializer=_init_gpu_parser, initargs=(sym_map,)) as pool:
+            for parsed in pool.imap_unordered(_parse_for_gpu, pending, chunksize=32):
                 if parsed["status"] != "parsed":
                     failed_records.append({"id": parsed["id"], "reason": parsed["reason"]})
                     errors += 1
-                    pbar.set_postfix({"err": errors})
+                    pbar.set_postfix({"ok": processed, "err": errors})
                     pbar.update(1)
                     continue
-                msg = _gpu_compute_xrd(parsed, args.peaks, args.tth_max, torch_mod, device, a_tab, b_tab, c_tab)
+                msg = _gpu_compute_xrd(parsed, args.peaks, args.tth_max, torch_mod, device, a_tab, b_tab, z_tab)
                 if msg["status"] == "success":
                     _write_result(cursor, msg, cod_names)
                     processed += 1
-                    if processed % 2000 == 0:
+                    if processed % 5000 == 0:
                         conn.commit()
                 else:
                     failed_records.append({"id": msg["id"], "reason": msg["reason"]})
@@ -476,12 +512,12 @@ def main() -> None:
                 pbar.update(1)
     else:
         tasks = [(cid, path, args.peaks, args.tth_max) for cid, path in pending]
-        with mp.Pool(processes=args.workers) as pool:
-            for msg in pool.imap_unordered(_cpu_worker, tasks, chunksize=16):
+        with mp.Pool(processes=args.workers, initializer=_init_cpu_worker) as pool:
+            for msg in pool.imap_unordered(_cpu_worker, tasks, chunksize=32):
                 if msg["status"] == "success":
                     _write_result(cursor, msg, cod_names)
                     processed += 1
-                    if processed % 2000 == 0:
+                    if processed % 5000 == 0:
                         conn.commit()
                 else:
                     failed_records.append({"id": msg["id"], "reason": msg["reason"]})
