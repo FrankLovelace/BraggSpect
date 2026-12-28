@@ -3,6 +3,16 @@ import { ref, onMounted, computed } from 'vue';
 import { useRouter } from 'vue-router';
 import axios from 'axios';
 import XrdChart from '../components/XrDChart.vue';
+import { detectWebGpu, runWebGpuRietveld, type WebGpuStatus } from '../utils/webgpuRietveld';
+
+const ANODE_WL: Record<string, number> = {
+  Cu: 1.5406,
+  Co: 1.78897,
+  Fe: 1.93604,
+  Mo: 0.7093,
+  Cr: 2.2897,
+  Ag: 0.55941,
+};
 
 const router = useRouter();
 const candidates = ref<any[]>([]);
@@ -13,6 +23,17 @@ const theoreticalData = ref<any>(null);
 const decision = ref<any>(null);
 const multiphaseResult = ref<any>(null);
 
+const engineMode = ref<'backend' | 'webgpu'>('backend');
+const backendPref = ref<'auto' | 'cpu'>('auto');
+const backendDevice = ref<any>(null);
+const webgpuStatus = ref<WebGpuStatus>({
+  available: false,
+  label: 'Detectando WebGPU...',
+  vendor: '',
+  architecture: '',
+});
+const lastComputeInfo = ref<{ backend: string; device: string; elapsedMs: number } | null>(null);
+
 const requiredElementsText = ref('');
 const excludedElementsText = ref('');
 
@@ -21,6 +42,7 @@ const isMultiphaseModalOpen = ref(false);
 const loading = ref(false);
 const isRefining = ref(false);
 const refiningLabel = ref('Poda de Rietveld');
+const refiningDetail = ref('Refinando factores de estructura |F|² y simetría cristalina...');
 
 const selectedIds = ref<Set<number>>(new Set());
 
@@ -30,7 +52,7 @@ const parseElementList = (raw: string): string[] =>
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
 
-onMounted(() => {
+onMounted(async () => {
   const state = window.history.state;
 
   if (state && state.candidates) {
@@ -46,7 +68,41 @@ onMounted(() => {
   if (savedData) {
     drxData.value = JSON.parse(savedData);
   }
+
+  const [gpuInfo, devRes] = await Promise.all([
+    detectWebGpu(),
+    axios.get('http://localhost:8000/api/math/device').catch(() => null),
+  ]);
+  webgpuStatus.value = gpuInfo;
+  if (devRes?.data) {
+    backendDevice.value = devRes.data;
+  }
+  if (!backendDevice.value?.gpu_available && gpuInfo.available) {
+    engineMode.value = 'webgpu';
+  }
 });
+
+const backendBadgeLabel = computed(() => {
+  const dev = backendDevice.value;
+  if (!dev) return 'Python (Detectando...)';
+  if (backendPref.value === 'cpu') return 'CPU (Forzado)';
+  if (dev.gpu_available) {
+    const tag = String(dev.backend || 'gpu').toUpperCase();
+    const vram = dev.vram_gb ? ` (${dev.vram_gb} GB)` : '';
+    return `${tag} · ${dev.device_name}${vram}`;
+  }
+  return dev.device_name || 'CPU';
+});
+
+const formatBackendTag = (tag?: string): string => {
+  const t = String(tag || '').toLowerCase();
+  if (t === 'cuda') return 'CUDA';
+  if (t === 'rocm') return 'ROCm';
+  if (t === 'mps') return 'MPS';
+  if (t === 'webgpu') return 'WebGPU';
+  if (t === 'web-cpu') return 'Web-CPU';
+  return 'CPU';
+};
 
 const allSelected = computed(() =>
   candidates.value.length > 0 && selectedIds.value.size === candidates.value.length
@@ -93,25 +149,74 @@ const runBatchRietveld = async (overrideList?: any[]) => {
   if (!drxData.value || sourceList.length === 0) return;
 
   isRefining.value = true;
-  refiningLabel.value = 'Refinamiento Rietveld (CIF |F|²)';
+  const anodeName = String(drxData.value.anode || 'Cu');
+  const t0 = performance.now();
 
   try {
-    const res = await axios.post('http://localhost:8000/api/math/rietveld-pruning', {
-      x: drxData.value.twoTheta,
-      y: drxData.value.intensity,
-      candidates: sourceList,
-      anode: drxData.value.anode || 'Cu',
-      required_elements: parseElementList(requiredElementsText.value),
-      excluded_elements: parseElementList(excludedElementsText.value),
-      use_cif: true,
-    });
+    if (engineMode.value === 'webgpu') {
+      refiningLabel.value = webgpuStatus.value.available
+        ? 'Rietveld WebGPU (Navegador)'
+        : 'Rietveld Web (CPU Fallback)';
+      refiningDetail.value = 'Extrayendo reflexiones CIF |F|² desde el servidor...';
 
-    if (Array.isArray(res.data)) {
-      candidates.value = res.data;
-      decision.value = null;
+      const reflRes = await axios.post('http://localhost:8000/api/math/cif-reflections', {
+        x: drxData.value.twoTheta,
+        y: drxData.value.intensity,
+        candidates: sourceList,
+        anode: anodeName,
+        required_elements: parseElementList(requiredElementsText.value),
+        excluded_elements: parseElementList(excludedElementsText.value),
+        use_cif: true,
+      });
+
+      const extracted = reflRes.data?.candidates || [];
+      const out = await runWebGpuRietveld({
+        x: drxData.value.twoTheta,
+        y: drxData.value.intensity,
+        bgSnip: reflRes.data?.bg_snip || [],
+        noiseFloor: Number(reflRes.data?.noise_floor || 0),
+        expPeaks: reflRes.data?.exp_peaks || [],
+        anodeWl: ANODE_WL[anodeName] ?? 1.5406,
+        candidates: extracted,
+        onProgress: (done, total, currentName) => {
+          refiningDetail.value = `Shader WGSL (${done + 1}/${total}): ${currentName}`;
+        },
+      });
+
+      candidates.value = out.candidates;
+      decision.value = out.decision;
+      lastComputeInfo.value = {
+        backend: out.compute_backend,
+        device: out.compute_device,
+        elapsedMs: Math.round(performance.now() - t0),
+      };
     } else {
-      candidates.value = res.data.candidates || [];
-      decision.value = res.data.decision || null;
+      refiningLabel.value = `Refinamiento Rietveld (${backendBadgeLabel.value})`;
+      refiningDetail.value = 'Refinando factores de estructura |F|² y simetría cristalina...';
+
+      const res = await axios.post('http://localhost:8000/api/math/rietveld-pruning', {
+        x: drxData.value.twoTheta,
+        y: drxData.value.intensity,
+        candidates: sourceList,
+        anode: anodeName,
+        required_elements: parseElementList(requiredElementsText.value),
+        excluded_elements: parseElementList(excludedElementsText.value),
+        use_cif: true,
+        device: backendPref.value,
+      });
+
+      if (Array.isArray(res.data)) {
+        candidates.value = res.data;
+        decision.value = null;
+      } else {
+        candidates.value = res.data.candidates || [];
+        decision.value = res.data.decision || null;
+        lastComputeInfo.value = {
+          backend: res.data.compute_backend || backendPref.value,
+          device: res.data.compute_device || backendBadgeLabel.value,
+          elapsedMs: Math.round(performance.now() - t0),
+        };
+      }
     }
     selectedIds.value.clear();
   } catch (e) {
@@ -248,11 +353,11 @@ const decisionBadge = computed(() => {
       <div class="absolute inset-0 border-8 border-red-500/10 rounded-full"></div>
       <div class="absolute inset-0 border-8 border-t-red-600 rounded-full animate-spin"></div>
       <div class="absolute inset-0 flex items-center justify-center">
-        <span class="text-red-500 font-bold font-mono text-lg animate-pulse">CIF</span>
+        <span class="text-red-500 font-bold font-mono text-lg animate-pulse">{{ engineMode === 'webgpu' ? 'GPU' : 'CIF' }}</span>
       </div>
     </div>
     <h2 class="text-3xl font-bold text-white mb-2 tracking-tight">{{ refiningLabel }}</h2>
-    <p class="text-slate-400 font-mono text-sm">Refinando factores de estructura |F|² y simetría cristalina...</p>
+    <p class="text-slate-400 font-mono text-sm">{{ refiningDetail }}</p>
   </div>
 
   <div class="p-8 h-full bg-slate-900 overflow-y-auto relative">
@@ -283,6 +388,53 @@ const decisionBadge = computed(() => {
         <button @click="router.back()" class="ml-2 p-2 text-slate-500 hover:text-white transition">
           <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
         </button>
+      </div>
+    </div>
+
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-4 bg-slate-800/40 border border-slate-800 rounded-2xl p-4">
+      <div class="flex flex-wrap items-center gap-3">
+        <span class="text-[10px] font-black uppercase tracking-widest text-slate-400">Motor Rietveld</span>
+        <div class="inline-flex rounded-xl bg-slate-950 p-1 border border-slate-700/80">
+          <button
+            @click="engineMode = 'backend'"
+            :class="[
+              'px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-2',
+              engineMode === 'backend' ? 'bg-blue-600 text-white shadow' : 'text-slate-400 hover:text-white'
+            ]"
+          >
+            <span :class="['w-2 h-2 rounded-full', backendDevice?.gpu_available ? 'bg-emerald-400' : 'bg-slate-400']"></span>
+            <span>Servidor: {{ backendBadgeLabel }}</span>
+          </button>
+          <button
+            @click="engineMode = 'webgpu'"
+            :class="[
+              'px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-2',
+              engineMode === 'webgpu' ? 'bg-purple-600 text-white shadow' : 'text-slate-400 hover:text-white'
+            ]"
+          >
+            <span :class="['w-2 h-2 rounded-full', webgpuStatus.available ? 'bg-emerald-400' : 'bg-amber-400']"></span>
+            <span>{{ webgpuStatus.available ? webgpuStatus.label : 'WebGPU (Fallback CPU)' }}</span>
+          </button>
+        </div>
+
+        <div v-if="engineMode === 'backend' && backendDevice?.gpu_available" class="inline-flex rounded-lg bg-slate-950 p-0.5 border border-slate-700/70">
+          <button
+            @click="backendPref = 'auto'"
+            :class="['px-2.5 py-1 rounded text-[11px] font-mono font-bold transition', backendPref === 'auto' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white']"
+          >
+            GPU ({{ String(backendDevice.backend || 'gpu').toUpperCase() }})
+          </button>
+          <button
+            @click="backendPref = 'cpu'"
+            :class="['px-2.5 py-1 rounded text-[11px] font-mono font-bold transition', backendPref === 'cpu' ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-white']"
+          >
+            CPU
+          </button>
+        </div>
+      </div>
+
+      <div v-if="lastComputeInfo" class="text-[11px] font-mono text-slate-300 bg-slate-950/70 border border-slate-700/70 px-3 py-1.5 rounded-lg">
+        Último cálculo: <b class="text-emerald-400">{{ formatBackendTag(lastComputeInfo.backend) }}</b> · {{ lastComputeInfo.device }} · {{ lastComputeInfo.elapsedMs >= 1000 ? `${(lastComputeInfo.elapsedMs / 1000).toFixed(2)} s` : `${lastComputeInfo.elapsedMs} ms` }}
       </div>
     </div>
 
@@ -394,6 +546,9 @@ const decisionBadge = computed(() => {
             </span>
             <span v-if="c.has_structure_factors" class="text-[10px] font-mono text-emerald-300 bg-emerald-500/15 px-2 py-0.5 rounded">
               CIF |F|²
+            </span>
+            <span v-if="c.is_refined && c.compute_backend" class="text-[10px] font-mono text-cyan-300 bg-cyan-500/15 px-2 py-0.5 rounded">
+              {{ formatBackendTag(c.compute_backend) }}
             </span>
           </div>
 
