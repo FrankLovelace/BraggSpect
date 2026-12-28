@@ -29,7 +29,7 @@ if str(BASE_DIR) not in sys.path:
 from core.accel import ROCM_INSTALL_HINT, resolve_torch_device
 
 DEFAULT_CIF_ROOT = os.environ.get("CIF_ROOT", str(BASE_DIR / "SVN" / "cod_cifs"))
-DEFAULT_DB_PATH = os.environ.get("HANAWALT_DB_PATH", str(BASE_DIR / "HanawaltIndex.db"))
+DEFAULT_DB_PATH = os.environ.get("HANAWALT_DB_PATH", str(BASE_DIR.parent / "bd" / "HanawaltIndex.db"))
 FAILED_LOG_PATH = str(Path(__file__).resolve().parent / "failed_cifs.json")
 WAVELENGTH_CU_KA1 = 1.54060
 

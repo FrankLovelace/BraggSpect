@@ -12,3 +12,4 @@ lib/
 *.db-wal
 *.db-shm
 HanawaltIndex.db.zip
+bd/*.zip

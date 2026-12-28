@@ -41,8 +41,8 @@ BraggSpect sigue una arquitectura de tres servicios locales desacoplados:
          |                              |
          v                              v
 +----------------------------------------------------------+
-|  HanawaltIndex.db (SQLite, 515,197 fases, 7.66M picos)   |
-|  Py/SVN/cod_cifs/ (mirror local CIF COD, opcional)       |
+|  bd/HanawaltIndex.db (SQLite, 515,197 fases, 7.66M picos)|
+|  Py/cif_cache/ (cache local de CIFs consultados)         |
 +----------------------------------------------------------+
 ```
 
@@ -93,7 +93,7 @@ En la vista de candidatos (`/candidates`), la aplicacion detecta automaticamente
 - **Python:** `3.11`, `3.12` o `3.13` junto con `uv` (recomendado) o `pip`.
 - **.NET:** SDK `.NET 8.0` y **Azure Functions Core Tools v4** (`func`).
 - **Node.js:** `20.x` o superior junto con `npm`.
-- **Base de datos:** `HanawaltIndex.db` ubicada tanto en `Py/HanawaltIndex.db` como en `Cs/Api/HanawaltIndex.db`.
+- **Base de datos:** descargue `HanawaltIndex.db.zip` desde los assets de Releases y descomprimalo en `bd/HanawaltIndex.db`.
 
 ---
 
@@ -259,7 +259,7 @@ Detener explicitamente y verificar estado:
 
 ### Windows 11 o Linux con Podman Desktop / `podman compose`
 
-Requisitos: **Podman Desktop** (con Podman Machine / WSL2) y `Py/HanawaltIndex.db` presente en el repositorio.
+Requisitos: **Podman Desktop** (con Podman Machine / WSL2) y `bd/HanawaltIndex.db` presente en el repositorio.
 
 Solo construir imagenes (sin iniciar contenedores):
 
@@ -286,7 +286,7 @@ podman compose -f compose.yml down
 ```
 
 Notas operativas:
-- `Py/HanawaltIndex.db` se monta en modo solo lectura (`/data/HanawaltIndex.db:ro,z`) y no se copia dentro de las imagenes.
+- `bd/HanawaltIndex.db` se monta en modo solo lectura (`/data/HanawaltIndex.db:ro,z`) y no se copia dentro de las imagenes.
 - Los archivos `.cif` descargados bajo demanda se conservan en el volumen nombrado `cif_cache`.
 - En Windows 11 con GPU AMD o Intel, el backend corre en CPU dentro del contenedor mientras el navegador del host ejecuta el motor Rietveld **WebGPU (WGSL)** directamente sobre DirectX 12.
 
@@ -299,7 +299,7 @@ El script `Py/tools/indexer.py` calcula los patrones teoricos (factores de dispe
 Seleccion automatica de GPU (CUDA o ROCm):
 
 ```bash
-Py/.venv/bin/python Py/tools/indexer.py --gpu --peaks 15 --cif-root Py/SVN/cod_cifs --db Py/HanawaltIndex.db
+Py/.venv/bin/python Py/tools/indexer.py --gpu --peaks 15 --cif-root Py/SVN/cod_cifs --db bd/HanawaltIndex.db
 ```
 
 Forzar NVIDIA CUDA:
@@ -320,7 +320,7 @@ Modo solo CPU multiproceso:
 Py/.venv/bin/python Py/tools/indexer.py --cpu --peaks 15 --workers 16
 ```
 
-Despues de regenerar el indice, copie `Py/HanawaltIndex.db` a `Cs/Api/HanawaltIndex.db` para mantener sincronizados ambos servicios.
+El archivo generado en `bd/HanawaltIndex.db` es compartido automaticamente por el motor Python, el gateway C# y los contenedores Podman.
 
 ---
 
@@ -354,7 +354,7 @@ Despues de regenerar el indice, copie `Py/HanawaltIndex.db` a `Cs/Api/HanawaltIn
 
 | Variable | Servicio | Valor por Defecto | Descripcion |
 | --- | --- | --- | --- |
-| `HANAWALT_DB_PATH` | `Py/` | `Py/HanawaltIndex.db` | Ruta absoluta o relativa a la base SQLite del indice Hanawalt. |
+| `HANAWALT_DB_PATH` | `Py/`, `Cs/Api/` | `bd/HanawaltIndex.db` | Ruta absoluta o relativa a la base SQLite del indice Hanawalt. |
 | `CIF_ROOT` | `Py/` | `Py/SVN/cod_cifs` | Directorio raiz del espejo local de archivos `.cif` de la COD. |
 | `CORS_ORIGINS` | `Py/` | `http://localhost:5173,...` | Lista separada por comas de origenes permitidos por CORS. |
 | `PYTHON_ENGINE_URL` | `Cs/Api/` | `http://localhost:8000` | URL base del motor FastAPI consumido por el gateway C#. |
@@ -376,6 +376,7 @@ BraggSpect/
 ├── compose.cuda.yml             Override opcional con GPU NVIDIA (CDI) para Podman Compose
 ├── README.md                    Documentacion tecnica del proyecto
 ├── LICENSE                      Licencia Apache 2.0
+├── bd/                          Ubicacion de HanawaltIndex.db (descomprimir aqui el asset ZIP)
 ├── Cs/Api/
 │   ├── Containerfile            Imagen multi-etapa .NET 8 / Azure Functions v4
 │   ├── Functions/               Endpoints HTTP (UploadFile, SearchHanawalt, SearchCod)

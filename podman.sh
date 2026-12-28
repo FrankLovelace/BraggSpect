@@ -84,8 +84,8 @@ do_build() {
 }
 
 do_up() {
-  if [ ! -f "$ROOT_DIR/Py/HanawaltIndex.db" ]; then
-    echo "Error: no se encontro $ROOT_DIR/Py/HanawaltIndex.db" >&2
+  if [ ! -f "$ROOT_DIR/bd/HanawaltIndex.db" ]; then
+    echo "Error: no se encontro $ROOT_DIR/bd/HanawaltIndex.db" >&2
     exit 1
   fi
 
@@ -110,7 +110,7 @@ do_up() {
     -e HANAWALT_DB_PATH=/data/HanawaltIndex.db
     -e CIF_ROOT=/data/cod_cifs
     -e "CORS_ORIGINS=http://localhost:${PORT},http://127.0.0.1:${PORT}"
-    -v "$ROOT_DIR/Py/HanawaltIndex.db:/data/HanawaltIndex.db:ro,z"
+    -v "$ROOT_DIR/bd/HanawaltIndex.db:/data/HanawaltIndex.db:ro,z"
     -v "$VOL_CACHE:/app/cif_cache"
   )
 
@@ -143,7 +143,7 @@ do_up() {
     --network-alias cs-api \
     -e PYTHON_ENGINE_URL=http://py:8000 \
     -e HANAWALT_DB_PATH=/data/HanawaltIndex.db \
-    -v "$ROOT_DIR/Py/HanawaltIndex.db:/data/HanawaltIndex.db:ro,z" \
+    -v "$ROOT_DIR/bd/HanawaltIndex.db:/data/HanawaltIndex.db:ro,z" \
     "$CS_IMAGE" >/dev/null
 
   podman run --rm -d \

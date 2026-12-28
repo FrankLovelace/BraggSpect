@@ -76,8 +76,8 @@ else
   PY_BIN="python3"
 fi
 
-CMD_PY="cd '$ROOT_DIR/Py' && '$PY_BIN' -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload"
-CMD_CS="export DOTNET_ROOT=\"\$HOME/.dotnet\" PATH=\"\$HOME/.local/bin:\$HOME/.dotnet:\$PATH\"; cd '$ROOT_DIR/Cs/Api' && if command -v func >/dev/null 2>&1; then func start; else echo 'Error: Azure Functions Core Tools (func) no esta instalado en PATH.'; fi"
+CMD_PY="export HANAWALT_DB_PATH='$ROOT_DIR/bd/HanawaltIndex.db'; cd '$ROOT_DIR/Py' && '$PY_BIN' -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload"
+CMD_CS="export HANAWALT_DB_PATH='$ROOT_DIR/bd/HanawaltIndex.db' DOTNET_ROOT=\"\$HOME/.dotnet\" PATH=\"\$HOME/.local/bin:\$HOME/.dotnet:\$PATH\"; cd '$ROOT_DIR/Cs/Api' && if command -v func >/dev/null 2>&1; then func start; else echo 'Error: Azure Functions Core Tools (func) no esta instalado en PATH.'; fi"
 
 if [ "$USE_SAFE_NPM" -eq 1 ]; then
   SAFE_NPM_BIN="$(command -v safe-npm 2>/dev/null || true)"

@@ -14,7 +14,7 @@ services:
       CIF_ROOT: /data/cod_cifs
       CORS_ORIGINS: http://localhost:8080,http://127.0.0.1:8080
     volumes:
-      - ./Py/HanawaltIndex.db:/data/HanawaltIndex.db:ro,z
+      - ./bd/HanawaltIndex.db:/data/HanawaltIndex.db:ro,z
       - cif_cache:/app/cif_cache
     networks:
       - braggspect
@@ -31,7 +31,7 @@ services:
       PYTHON_ENGINE_URL: http://py:8000
       HANAWALT_DB_PATH: /data/HanawaltIndex.db
     volumes:
-      - ./Py/HanawaltIndex.db:/data/HanawaltIndex.db:ro,z
+      - ./bd/HanawaltIndex.db:/data/HanawaltIndex.db:ro,z
     networks:
       - braggspect
 

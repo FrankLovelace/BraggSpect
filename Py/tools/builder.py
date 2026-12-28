@@ -16,7 +16,7 @@ import requests
 
 warnings.filterwarnings("ignore")
 
-DB_PATH = os.environ.get("HANAWALT_DB_PATH", os.path.join(os.path.dirname(__file__), "..", "HanawaltIndex.db"))
+DB_PATH = os.environ.get("HANAWALT_DB_PATH", os.path.join(os.path.dirname(__file__), "..", "..", "bd", "HanawaltIndex.db"))
 COD_BASE_URL = "https://www.crystallography.net/cod/"
 MAX_PEAKS = 15
 COMMIT_INTERVAL = 5000

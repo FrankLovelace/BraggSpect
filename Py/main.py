@@ -38,7 +38,7 @@ from core.scoring import calculate_fast_match
 from core.stripping import estimate_background, rachinger_correction
 
 
-DB_PATH = Path(os.environ.get("HANAWALT_DB_PATH", str(BASE_DIR / "HanawaltIndex.db")))
+DB_PATH = Path(os.environ.get("HANAWALT_DB_PATH", str(BASE_DIR.parent / "bd" / "HanawaltIndex.db")))
 
 DEFAULT_CORS = [
     "http://localhost:5173",

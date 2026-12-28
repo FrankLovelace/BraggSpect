@@ -34,9 +34,27 @@ namespace Api.Services
         {
             _httpClient = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
             _pythonBaseUrl = (Environment.GetEnvironmentVariable("PYTHON_ENGINE_URL") ?? "http://localhost:8000").TrimEnd('/');
-            string dbPath = Environment.GetEnvironmentVariable("HANAWALT_DB_PATH")
-                ?? Path.Combine(AppContext.BaseDirectory, "HanawaltIndex.db");
+            string dbPath = ResolveDbPath();
             _sqliteConn = $"Data Source={dbPath};Mode=ReadOnly";
+        }
+
+        private static string ResolveDbPath()
+        {
+            string? envPath = Environment.GetEnvironmentVariable("HANAWALT_DB_PATH");
+            if (!string.IsNullOrWhiteSpace(envPath)) return envPath;
+
+            foreach (string start in new[] { Directory.GetCurrentDirectory(), AppContext.BaseDirectory })
+            {
+                var dir = new DirectoryInfo(start);
+                for (int i = 0; i < 6 && dir != null; i++)
+                {
+                    string candidate = Path.Combine(dir.FullName, "bd", "HanawaltIndex.db");
+                    if (File.Exists(candidate)) return candidate;
+                    dir = dir.Parent;
+                }
+            }
+
+            return Path.Combine(AppContext.BaseDirectory, "HanawaltIndex.db");
         }
 
         public async Task<List<CodResult>> PipelineSearchAsync(List<double> dValues, double[] xExp, double[] yExp, string anode)
