@@ -135,12 +135,21 @@ dotnet build
 
 ### 3. Interfaz Web (`web/`)
 
+Con Node.js / npm local:
+
 ```bash
 cd web
 npm install
 ```
 
-Nota: si el repositorio se clono o copio desde otro sistema operativo (por ejemplo, de Windows a Linux), elimine `web/node_modules` y ejecute `npm install` para regenerar los binarios nativos de Rollup/esbuild.
+Con `safe-npm` (contenedor aislado Podman):
+
+```bash
+cd web
+safe-npm npm install
+```
+
+Nota: si el repositorio se clono o copio desde otro sistema operativo (por ejemplo, de Windows a Linux), elimine `web/node_modules` y ejecute `npm install` (o `safe-npm npm install`) para regenerar los binarios nativos de Rollup/esbuild.
 
 ---
 
@@ -155,13 +164,25 @@ chmod +x start.sh
 ./start.sh
 ```
 
-Modos disponibles en `start.sh`:
+Modos y flags disponibles en `start.sh` (combinables entre si):
 
-| Comando | Comportamiento |
+| Flag | Comportamiento |
 | --- | --- |
-| `./start.sh` | Abre 3 ventanas de terminal independientes (detecta `konsole`, `gnome-terminal`, `xfce4-terminal`, `kitty`, `alacritty`, `wezterm`, `xterm`; con fallback a `tmux`). |
-| `./start.sh --tmux` | Inicia los 3 servicios en una sesion `tmux` llamada `braggspect` con 3 paneles en mosaico. |
-| `./start.sh --inline` | Ejecuta los 3 servicios en la terminal actual y los detiene en conjunto con `Ctrl+C`. |
+| `(sin flags)` | Abre 3 ventanas de terminal independientes (detecta `konsole`, `gnome-terminal`, `xfce4-terminal`, `kitty`, `alacritty`, `wezterm`, `xterm`; con fallback a `tmux`). |
+| `--tmux` | Inicia los 3 servicios en una sesion `tmux` llamada `braggspect` con 3 paneles en mosaico. |
+| `--inline` | Ejecuta los 3 servicios en la terminal actual y los detiene en conjunto con `Ctrl+C`. |
+| `--safe-npm` | Ejecuta el frontend `web/` dentro de `safe-npm` (`--port 5173 npm run dev -- --host 0.0.0.0`). |
+| `--allow-scripts` | Reenvia `--allow-scripts` a `safe-npm` (implica `--safe-npm`). |
+| `--web-port PUERTO` | Cambia el puerto expuesto por Vite y `safe-npm` (por defecto `5173`). |
+| `--safe-npm-flag ARG` | Reenvia un flag adicional a `safe-npm` (repetible; implica `--safe-npm`). |
+
+Ejemplos con `safe-npm`:
+
+```bash
+./start.sh --safe-npm
+./start.sh --tmux --safe-npm
+./start.sh --safe-npm --allow-scripts --web-port 5174
+```
 
 ### Inicio Manual
 
@@ -184,6 +205,13 @@ Terminal 3 — Interfaz Web (`http://localhost:5173`):
 ```bash
 cd web
 npm run dev
+```
+
+Alternativa con `safe-npm`:
+
+```bash
+cd web
+safe-npm --port 5173 npm run dev -- --host 0.0.0.0
 ```
 
 Una vez iniciados los tres servicios, abra `http://localhost:5173` en el navegador.

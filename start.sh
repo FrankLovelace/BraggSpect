@@ -2,7 +2,73 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MODE="${1:-auto}"
+MODE="auto"
+USE_SAFE_NPM=0
+WEB_PORT="5173"
+SAFE_NPM_FLAGS=()
+
+usage() {
+  echo "Uso: ./start.sh [opciones]"
+  echo ""
+  echo "Modos de terminal:"
+  echo "  (por defecto)        Abre 3 terminales (Python :8000, C# :7071, Web :5173)"
+  echo "  --tmux               Inicia los 3 servicios en una sesion tmux con 3 paneles"
+  echo "  --inline             Ejecuta los 3 servicios en la terminal actual"
+  echo ""
+  echo "Opciones para frontend (safe-npm):"
+  echo "  --safe-npm           Ejecuta web/ dentro del contenedor aislado safe-npm (Podman)"
+  echo "  --allow-scripts      Reenvia --allow-scripts a safe-npm (implica --safe-npm)"
+  echo "  --web-port PUERTO    Puerto del servidor Vite y redireccion de safe-npm (defecto: 5173)"
+  echo "  --safe-npm-flag ARG  Flag adicional para safe-npm (repetible, implica --safe-npm)"
+  echo "  -h, --help           Muestra esta ayuda"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --tmux)
+      MODE="tmux"
+      shift
+      ;;
+    --inline)
+      MODE="inline"
+      shift
+      ;;
+    --safe-npm)
+      USE_SAFE_NPM=1
+      shift
+      ;;
+    --allow-scripts)
+      USE_SAFE_NPM=1
+      SAFE_NPM_FLAGS+=("--allow-scripts")
+      shift
+      ;;
+    --web-port)
+      if [[ -z "${2:-}" ]]; then
+        echo "Error: --web-port requiere un numero de puerto." >&2
+        exit 1
+      fi
+      WEB_PORT="$2"
+      shift 2
+      ;;
+    --safe-npm-flag)
+      if [[ -z "${2:-}" ]]; then
+        echo "Error: --safe-npm-flag requiere un argumento." >&2
+        exit 1
+      fi
+      USE_SAFE_NPM=1
+      SAFE_NPM_FLAGS+=("$2")
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Opcion desconocida: $1 (usa --help)" >&2
+      exit 1
+      ;;
+  esac
+done
 
 if [ -x "$ROOT_DIR/Py/.venv/bin/python" ]; then
   PY_BIN="$ROOT_DIR/Py/.venv/bin/python"
@@ -12,7 +78,26 @@ fi
 
 CMD_PY="cd '$ROOT_DIR/Py' && '$PY_BIN' -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload"
 CMD_CS="cd '$ROOT_DIR/Cs/Api' && if command -v func >/dev/null 2>&1; then func start; else echo 'Error: Azure Functions Core Tools (func) no esta instalado en PATH.'; fi"
-CMD_WEB="cd '$ROOT_DIR/web' && if command -v npm >/dev/null 2>&1; then npm run dev; else echo 'Error: npm no esta instalado en PATH.'; fi"
+
+if [ "$USE_SAFE_NPM" -eq 1 ]; then
+  SAFE_NPM_BIN="$(command -v safe-npm 2>/dev/null || true)"
+  if [ -z "$SAFE_NPM_BIN" ] && [ -x "$HOME/.local/bin/safe-npm" ]; then
+    SAFE_NPM_BIN="$HOME/.local/bin/safe-npm"
+  fi
+  if [ -z "$SAFE_NPM_BIN" ]; then
+    echo "Error: safe-npm no encontrado en PATH ni en $HOME/.local/bin/safe-npm." >&2
+    exit 1
+  fi
+  SAFE_FLAGS_STR=""
+  for fl in "${SAFE_NPM_FLAGS[@]}"; do
+    SAFE_FLAGS_STR+=" $(printf '%q' "$fl")"
+  done
+  CMD_WEB="cd '$ROOT_DIR/web' && '$SAFE_NPM_BIN' --port '$WEB_PORT'${SAFE_FLAGS_STR} npm run dev -- --host 0.0.0.0 --port '$WEB_PORT'"
+  WEB_LABEL="Web UI safe-npm (:$WEB_PORT)"
+else
+  CMD_WEB="cd '$ROOT_DIR/web' && if command -v npm >/dev/null 2>&1; then npm run dev -- --port '$WEB_PORT'; else echo 'Error: npm no esta instalado en PATH. Usa ./start.sh --safe-npm si utilizas safe-npm.'; fi"
+  WEB_LABEL="Web UI (:$WEB_PORT)"
+fi
 
 launch_inline() {
   trap 'kill 0' EXIT INT TERM
@@ -57,39 +142,28 @@ launch_gui_terminal() {
 }
 
 case "$MODE" in
-  --inline)
+  inline)
     launch_inline
     ;;
-  --tmux)
+  tmux)
     if ! command -v tmux >/dev/null 2>&1; then
       echo "Error: tmux no esta instalado." >&2
       exit 1
     fi
     launch_tmux
     ;;
-  --help|-h)
-    echo "Uso: ./start.sh [--tmux | --inline]"
-    echo "  (sin flags)  Abre 3 terminales (Python :8000, C# :7071, Web :5173)"
-    echo "  --tmux       Inicia los 3 servicios en una sesion tmux con 3 paneles"
-    echo "  --inline     Ejecuta los 3 servicios en la terminal actual"
-    exit 0
-    ;;
   auto)
     if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && launch_gui_terminal "BraggSpect - Python Engine (:8000)" "$CMD_PY"; then
       launch_gui_terminal "BraggSpect - C# API (:7071)" "$CMD_CS"
-      launch_gui_terminal "BraggSpect - Web UI (:5173)" "$CMD_WEB"
+      launch_gui_terminal "BraggSpect - $WEB_LABEL" "$CMD_WEB"
       echo "BraggSpect iniciado en 3 terminales:"
       echo "  Python Engine : http://localhost:8000"
       echo "  C# Gateway    : http://localhost:7071"
-      echo "  Web UI        : http://localhost:5173"
+      echo "  $WEB_LABEL : http://localhost:$WEB_PORT"
     elif command -v tmux >/dev/null 2>&1; then
       launch_tmux
     else
       launch_inline
     fi
-    ;;
-  *)
-    echo "Opcion desconocida: $MODE (usa --help)" >&2
-    exit 1
     ;;
 esac
