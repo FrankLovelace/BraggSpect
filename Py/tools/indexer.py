@@ -23,6 +23,11 @@ warnings.filterwarnings("ignore")
 logging.getLogger("pymatgen").setLevel(logging.CRITICAL)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from core.accel import ROCM_INSTALL_HINT, resolve_torch_device
+
 DEFAULT_CIF_ROOT = os.environ.get("CIF_ROOT", str(BASE_DIR / "SVN" / "cod_cifs"))
 DEFAULT_DB_PATH = os.environ.get("HANAWALT_DB_PATH", str(BASE_DIR / "HanawaltIndex.db"))
 FAILED_LOG_PATH = str(Path(__file__).resolve().parent / "failed_cifs.json")
@@ -408,6 +413,8 @@ def parse_args() -> argparse.Namespace:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--cpu", action="store_true")
     mode.add_argument("--gpu", action="store_true")
+    mode.add_argument("--cuda", action="store_true")
+    mode.add_argument("--rocm", action="store_true")
     parser.add_argument("--peaks", type=int, default=15)
     parser.add_argument("--tth-max", type=float, default=90.0)
     parser.add_argument("--workers", type=int, default=max(1, min((os.cpu_count() or 4) - 2, 22)))
@@ -422,27 +429,34 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    use_gpu = bool(args.gpu)
+    if args.rocm:
+        pref = "rocm"
+    elif args.cuda:
+        pref = "cuda"
+    elif args.gpu:
+        pref = "gpu"
+    else:
+        pref = "cpu"
 
     torch_mod = None
     device = None
+    backend_tag = "cpu"
+    device_label = ""
     a_tab = b_tab = z_tab = None
     sym_map: dict[str, int] = {}
 
-    if use_gpu:
-        try:
-            import torch as _torch
-            if not _torch.cuda.is_available():
-                print("CUDA no disponible; cambiando a modo --cpu")
-                use_gpu = False
+    if pref != "cpu":
+        torch_mod, device, backend_tag, device_label = resolve_torch_device(pref)
+        if backend_tag == "cpu":
+            if pref == "rocm":
+                print(f"AMD ROCm no disponible en PyTorch; instala con: {ROCM_INSTALL_HINT}")
             else:
-                torch_mod = _torch
-                device = _torch.device("cuda")
-                a_tab, b_tab, z_tab, sym_map = _build_scattering_tables(_torch, device)
-                print(f"Modo GPU activo: {_torch.cuda.get_device_name(0)} | workers CPU parseo: {args.workers}")
-        except ImportError:
-            print("PyTorch no está instalado en este entorno; cambiando a modo --cpu")
-            use_gpu = False
+                print(f"GPU ({pref.upper()}) no disponible; cambiando a modo --cpu")
+        else:
+            a_tab, b_tab, z_tab, sym_map = _build_scattering_tables(torch_mod, device)
+            print(f"Modo {backend_tag.upper()} activo: {device_label} | workers CPU parseo: {args.workers}")
+
+    use_gpu = backend_tag != "cpu"
 
     if not use_gpu:
         print(f"Modo CPU activo | workers: {args.workers} | peaks: {args.peaks} | tth_max: {args.tth_max}")
@@ -487,7 +501,7 @@ def main() -> None:
     processed = 0
     errors = 0
 
-    pbar = tqdm(total=total, desc="GPU" if use_gpu else "CPU", unit="mat")
+    pbar = tqdm(total=total, desc=backend_tag.upper() if use_gpu else "CPU", unit="mat", mininterval=5.0)
 
     if use_gpu:
         ctx = mp.get_context("spawn")

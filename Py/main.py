@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+import multiprocessing as mp
 import os
 from pathlib import Path
 import sqlite3
@@ -16,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import numpy as np
 from pydantic import BaseModel, ConfigDict
 
+from core.accel import get_device_info
 from core.cif_loader import prefetch_cifs
 from core.constants import ANODES
 from core.death_match import run_adaptive_death_match
@@ -26,10 +28,14 @@ from core.decision import (
     filter_by_elements,
 )
 from core.dedup import deduplicate_by_cell
-from core.hanawalt import extract_top_peaks
-from core.rietveld_engine import refine_candidate, refine_multiphase
+from core.hanawalt import extract_all_peaks, extract_top_peaks
+from core.rietveld_engine import (
+    extract_candidate_profile_data,
+    refine_candidate,
+    refine_multiphase,
+)
 from core.scoring import calculate_fast_match
-from core.stripping import rachinger_correction
+from core.stripping import estimate_background, rachinger_correction
 
 
 DB_PATH = Path(os.environ.get("HANAWALT_DB_PATH", str(BASE_DIR / "HanawaltIndex.db")))
@@ -83,6 +89,18 @@ class CandidateInput(BaseModel):
 
 
 class RietveldPruningRequest(BaseModel):
+    x: List[float]
+    y: List[float]
+    candidates: List[CandidateInput]
+    anode: str = "Cu"
+    required_elements: Optional[List[str]] = None
+    excluded_elements: Optional[List[str]] = None
+    allowed_elements: Optional[List[str]] = None
+    use_cif: bool = True
+    device: str = "auto"
+
+
+class CifReflectionsRequest(BaseModel):
     x: List[float]
     y: List[float]
     candidates: List[CandidateInput]
@@ -149,9 +167,9 @@ def _prefetch_with_fallbacks(candidate_dicts: list[dict[str, Any]]) -> None:
 
 
 def _refine_single_candidate(
-    payload: tuple[dict[str, Any], np.ndarray, np.ndarray, float, bool]
+    payload: tuple[dict[str, Any], np.ndarray, np.ndarray, float, bool, str]
 ) -> dict[str, Any] | None:
-    candidate, x_exp, y_exp, wl, use_cif = payload
+    candidate, x_exp, y_exp, wl, use_cif, device = payload
     try:
         lattice = _extract_lattice(candidate)
         cid = candidate.get("id") if use_cif else None
@@ -162,6 +180,7 @@ def _refine_single_candidate(
             wl,
             cod_id=cid,
             allow_cif_download=False,
+            device=device,
         )
         if r_wp >= 999.0:
             return None
@@ -175,6 +194,8 @@ def _refine_single_candidate(
             "space_group": stats["space_group"] or candidate.get("spaceGroup") or "",
             "crystal_system": stats["crystal_system"],
             "has_structure_factors": stats["has_structure_factors"],
+            "compute_backend": stats["compute_backend"],
+            "compute_device": stats["compute_device"],
             "refined_cell": stats["cell"],
             "refined_y": y_fit,
             "is_refined": True,
@@ -192,8 +213,22 @@ def _refine_single_candidate(
                 "has_structure_factors": stats["has_structure_factors"],
                 "crystal_system": stats["crystal_system"],
                 "space_group": stats["space_group"],
+                "compute_backend": stats["compute_backend"],
+                "compute_device": stats["compute_device"],
             },
         }
+    except Exception:
+        return None
+
+
+def _extract_single_profile(
+    payload: tuple[float, float, dict[str, Any], float, bool]
+) -> dict[str, Any] | None:
+    x_min, x_max, candidate, wl, use_cif = payload
+    try:
+        return extract_candidate_profile_data(
+            x_min, x_max, candidate, wl, use_cif=use_cif, allow_cif_download=False
+        )
     except Exception:
         return None
 
@@ -212,6 +247,11 @@ def health_check():
         "db_path": str(DB_PATH),
         "peaks_indexed": int(row[0]) if row else 0,
     }
+
+
+@app.get("/api/math/device")
+def math_device():
+    return get_device_info("auto")
 
 
 @app.post("/api/math/process")
@@ -363,6 +403,8 @@ def rietveld_pruning(data: RietveldPruningRequest):
     x_exp = np.asarray(data.x, dtype=np.float64)
     y_exp = np.asarray(data.y, dtype=np.float64)
     wl = ANODES.get(data.anode, ANODES["Cu"])["ka1"]
+    dev_info = get_device_info(data.device)
+    active_backend = dev_info["backend"]
 
     raw_dicts = [c.model_dump() for c in data.candidates]
     filtered = filter_by_elements(
@@ -375,18 +417,27 @@ def rietveld_pruning(data: RietveldPruningRequest):
 
     if not candidate_dicts:
         decision = evaluate_decision([], x_exp, y_exp, wl)
-        return {"decision": decision, "candidates": []}
+        return {
+            "decision": decision,
+            "candidates": [],
+            "compute_backend": active_backend,
+            "compute_device": dev_info["device_name"],
+        }
 
     if data.use_cif:
         _prefetch_with_fallbacks(candidate_dicts)
 
-    tasks = [(c, x_exp, y_exp, wl, data.use_cif) for c in candidate_dicts]
+    tasks = [(c, x_exp, y_exp, wl, data.use_cif, active_backend) for c in candidate_dicts]
 
     if len(tasks) == 1:
         raw_results = [_refine_single_candidate(tasks[0])]
+    elif active_backend != "cpu":
+        max_workers = min(os.cpu_count() or 1, len(tasks), 6)
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            raw_results = list(executor.map(_refine_single_candidate, tasks))
     else:
         max_workers = min(os.cpu_count() or 1, len(tasks), 8)
-        with ProcessPoolExecutor(max_workers=max_workers) as executor:
+        with ProcessPoolExecutor(max_workers=max_workers, mp_context=mp.get_context("spawn")) as executor:
             raw_results = list(executor.map(_refine_single_candidate, tasks))
 
     valid_results = [r for r in raw_results if r is not None]
@@ -396,6 +447,64 @@ def rietveld_pruning(data: RietveldPruningRequest):
     return {
         "decision": decision,
         "candidates": refined_results,
+        "compute_backend": active_backend,
+        "compute_device": dev_info["device_name"],
+    }
+
+
+@app.post("/api/math/cif-reflections")
+def cif_reflections(data: CifReflectionsRequest):
+    if len(data.x) == 0 or len(data.x) != len(data.y):
+        raise HTTPException(status_code=400, detail="Vectores x e y inválidos")
+
+    x_exp = np.asarray(data.x, dtype=np.float64)
+    y_exp = np.asarray(data.y, dtype=np.float64)
+    wl = ANODES.get(data.anode, ANODES["Cu"])["ka1"]
+
+    raw_dicts = [c.model_dump() for c in data.candidates]
+    filtered = filter_by_elements(
+        raw_dicts,
+        required_elements=data.required_elements,
+        excluded_elements=data.excluded_elements,
+        allowed_elements=data.allowed_elements,
+    )
+    candidate_dicts = deduplicate_by_cell(filtered)
+
+    bg_snip = estimate_background(x_exp, y_exp)
+    y_net = np.maximum(y_exp - bg_snip, 0.0)
+    max_net = float(np.max(y_net)) if len(y_net) > 0 else 0.0
+    dy = np.diff(y_exp)
+    noise_sigma = 1.4826 * float(np.median(np.abs(dy - np.median(dy)))) / np.sqrt(2.0) if len(dy) > 0 else 0.0
+    noise_floor = max(noise_sigma * 3.0, max_net * 0.015)
+    exp_peaks = extract_all_peaks(x_exp, y_exp, wl)
+
+    if not candidate_dicts:
+        return {
+            "bg_snip": bg_snip.tolist(),
+            "noise_floor": round(noise_floor, 4),
+            "exp_peaks": exp_peaks,
+            "candidates": [],
+        }
+
+    if data.use_cif:
+        _prefetch_with_fallbacks(candidate_dicts)
+
+    x_min, x_max = float(x_exp[0]), float(x_exp[-1])
+    tasks = [(x_min, x_max, c, wl, data.use_cif) for c in candidate_dicts]
+
+    if len(tasks) == 1:
+        profiles = [_extract_single_profile(tasks[0])]
+    else:
+        max_workers = min(os.cpu_count() or 1, len(tasks), 8)
+        with ProcessPoolExecutor(max_workers=max_workers, mp_context=mp.get_context("spawn")) as executor:
+            profiles = list(executor.map(_extract_single_profile, tasks))
+
+    valid_profiles = [p for p in profiles if p is not None]
+    return {
+        "bg_snip": np.round(bg_snip, 4).tolist(),
+        "noise_floor": round(noise_floor, 4),
+        "exp_peaks": exp_peaks,
+        "candidates": valid_profiles,
     }
 
 

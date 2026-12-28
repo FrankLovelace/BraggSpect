@@ -6,6 +6,10 @@ from numpy.polynomial.chebyshev import Chebyshev
 from scipy.optimize import least_squares
 from scipy.stats import pearsonr
 
+from core.accel import (
+    batched_grid_init_gpu,
+    resolve_torch_device,
+)
 from core.cif_loader import load_cif_reflections
 from core.hanawalt import extract_all_peaks
 from core.stripping import estimate_background
@@ -158,6 +162,20 @@ def _pack_cell(
             min(150.0, ga0 + angle_tol),
         ]
     return vals, lo, hi
+
+
+def _scale_cell_lengths(
+    mode: str,
+    cell_p0: list[float],
+    cell_lo: list[float],
+    cell_hi: list[float],
+    factor: float,
+) -> list[float]:
+    n_len = 1 if mode in ("cubic", "rhombohedral") else (2 if mode in ("tetragonal", "hexagonal") else 3)
+    scaled = list(cell_p0)
+    for i in range(min(n_len, len(scaled))):
+        scaled[i] = float(np.clip(scaled[i] * factor, cell_lo[i] + 1e-5, cell_hi[i] - 1e-5))
+    return scaled
 
 
 def _unpack_cell(mode: str, params: np.ndarray) -> tuple[float, float, float, float, float, float]:
@@ -441,6 +459,7 @@ def refine_candidate(
     n_bg_terms: int = 3,
     cod_id: int | None = None,
     allow_cif_download: bool = True,
+    device: str = "cpu",
 ) -> tuple[float, list, list, dict]:
     x_exp = np.asarray(x_exp, dtype=np.float64)
     y_exp = np.asarray(y_exp, dtype=np.float64)
@@ -538,7 +557,21 @@ def refine_candidate(
             return 999.0, [], [], {"error": "no reflections in scan range", "fom": 0.0}
         w0 = mult0 * _lp_raw(tth0)
 
-    zero_est, scale_est = _estimate_zero_and_scale(x_opt, y_net_opt, tth0, w0)
+    torch_mod, torch_dev, backend_tag, device_label = resolve_torch_device(device)
+    use_gpu = torch_mod is not None and torch_dev is not None
+
+    gpu_init: tuple[float, float, float, float, float] | None = None
+    if use_gpu:
+        gpu_stride = max(1, len(x_exp) // 1500)
+        x_gpu_t = torch_mod.as_tensor(x_exp[::gpu_stride], device=torch_dev, dtype=torch_mod.float32)
+        y_net_gpu_t = torch_mod.as_tensor(y_net_init[::gpu_stride], device=torch_dev, dtype=torch_mod.float32)
+        wt_gpu_t = torch_mod.as_tensor(
+            1.0 / np.maximum(y_exp[::gpu_stride], 1.0), device=torch_dev, dtype=torch_mod.float32
+        )
+        gpu_init = batched_grid_init_gpu(x_gpu_t, y_net_gpu_t, wt_gpu_t, tth0, w0, torch_mod, torch_dev)
+        zero_est, _, _, _, scale_est = gpu_init
+    else:
+        zero_est, scale_est = _estimate_zero_and_scale(x_opt, y_net_opt, tth0, w0)
     bg_delta_bound = max(max_net * 0.20, float(np.median(bg_snip)) * 0.40, 15.0)
     scale_hi = max(scale_est * 4.0, max_net * 4.0, 10.0)
 
@@ -582,50 +615,77 @@ def refine_candidate(
     def _eval_full(p: np.ndarray, r_pref: float = 1.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         return _eval_on_grid(p, x_exp, x_norm, bg_snip, r_pref)
 
-    lo_s1 = [*cell_lo, -0.5, 0.0, 0.0005, *([-bg_delta_bound] * n_bg_terms)]
-    hi_s1 = [*cell_hi, 0.5, scale_hi, 0.25, *([bg_delta_bound] * n_bg_terms)]
-
-    def _obj_s1(p_s1: np.ndarray) -> np.ndarray:
-        full_p = np.concatenate([
-            p_s1[: n_cell + 2],
-            np.array([0.01, -0.01, p_s1[n_cell + 2], 0.35], dtype=np.float64),
-            p_s1[n_cell + 3 :],
-        ])
-        y_calc, _, _ = _eval_opt(full_p)
-        return (y_opt - y_calc) * sqrt_weights_opt
-
-    zero_starts = sorted({round(zero_est, 4), 0.0})
-    best_s1 = None
-    best_s1_cost = np.inf
-
-    for z_start in zero_starts:
-        p0_s1 = [
-            *cell_p0,
-            float(np.clip(z_start, -0.49, 0.49)),
-            float(np.clip(scale_est, 0.0, scale_hi)),
-            0.03,
-            *([0.0] * n_bg_terms),
-        ]
-        try:
-            res_s1 = least_squares(
-                _obj_s1, p0_s1, bounds=(lo_s1, hi_s1), method="trf", ftol=1e-3, xtol=1e-3, gtol=1e-3, max_nfev=120
-            )
-            if res_s1.cost < best_s1_cost:
-                best_s1_cost = float(res_s1.cost)
-                best_s1 = res_s1
-        except Exception:
-            continue
-
-    if best_s1 is None:
-        return 999.0, [], [], {"error": "stage 1 failed", "fom": 0.0}
-
     lo_s2 = [*cell_lo, -0.5, 0.0, 0.0, -0.1, 0.0005, 0.0, *([-bg_delta_bound] * n_bg_terms)]
     hi_s2 = [*cell_hi, 0.5, scale_hi, 0.25, 0.05, 0.25, 1.0, *([bg_delta_bound] * n_bg_terms)]
-    p0_s2 = np.concatenate([
-        best_s1.x[: n_cell + 2],
-        np.array([0.01, -0.01, float(np.clip(best_s1.x[n_cell + 2], 0.0006, 0.24)), 0.35], dtype=np.float64),
-        best_s1.x[n_cell + 3 :],
-    ])
+
+    if gpu_init is not None:
+        z_g, sc_g, w_g, eta_g, scale_g = gpu_init
+        cell_init_g = _scale_cell_lengths(mode, cell_p0, cell_lo, cell_hi, sc_g)
+        p0_s2 = np.array(
+            [
+                *cell_init_g,
+                float(np.clip(z_g, -0.49, 0.49)),
+                float(np.clip(scale_g, 0.0, scale_hi)),
+                0.01,
+                -0.01,
+                float(np.clip(w_g, 0.0006, 0.24)),
+                float(np.clip(eta_g, 0.01, 0.99)),
+                *([0.0] * n_bg_terms),
+            ],
+            dtype=np.float64,
+        )
+        s2_max_nfev = 140
+    else:
+        lo_s1 = [*cell_lo, -0.5, 0.0, 0.0005, *([-bg_delta_bound] * n_bg_terms)]
+        hi_s1 = [*cell_hi, 0.5, scale_hi, 0.25, *([bg_delta_bound] * n_bg_terms)]
+
+        def _obj_s1(p_s1: np.ndarray) -> np.ndarray:
+            full_p = np.concatenate([
+                p_s1[: n_cell + 2],
+                np.array([0.01, -0.01, p_s1[n_cell + 2], 0.35], dtype=np.float64),
+                p_s1[n_cell + 3 :],
+            ])
+            y_calc, _, _ = _eval_opt(full_p)
+            return (y_opt - y_calc) * sqrt_weights_opt
+
+        zero_starts = sorted({round(zero_est, 4), 0.0})
+        best_s1 = None
+        best_s1_cost = np.inf
+
+        for z_start in zero_starts:
+            p0_s1 = [
+                *cell_p0,
+                float(np.clip(z_start, -0.49, 0.49)),
+                float(np.clip(scale_est, 0.0, scale_hi)),
+                0.03,
+                *([0.0] * n_bg_terms),
+            ]
+            try:
+                res_s1 = least_squares(
+                    _obj_s1,
+                    p0_s1,
+                    bounds=(lo_s1, hi_s1),
+                    method="trf",
+                    ftol=1e-3,
+                    xtol=1e-3,
+                    gtol=1e-3,
+                    max_nfev=120,
+                )
+                if res_s1.cost < best_s1_cost:
+                    best_s1_cost = float(res_s1.cost)
+                    best_s1 = res_s1
+            except Exception:
+                continue
+
+        if best_s1 is None:
+            return 999.0, [], [], {"error": "stage 1 failed", "fom": 0.0}
+
+        p0_s2 = np.concatenate([
+            best_s1.x[: n_cell + 2],
+            np.array([0.01, -0.01, float(np.clip(best_s1.x[n_cell + 2], 0.0006, 0.24)), 0.35], dtype=np.float64),
+            best_s1.x[n_cell + 3 :],
+        ])
+        s2_max_nfev = 250
 
     def _obj_s2(p_s2: np.ndarray) -> np.ndarray:
         y_calc, _, _ = _eval_opt(p_s2)
@@ -633,7 +693,14 @@ def refine_candidate(
 
     try:
         res_s2 = least_squares(
-            _obj_s2, p0_s2, bounds=(lo_s2, hi_s2), method="trf", ftol=1e-4, xtol=1e-4, gtol=1e-4, max_nfev=250
+            _obj_s2,
+            p0_s2,
+            bounds=(lo_s2, hi_s2),
+            method="trf",
+            ftol=1e-4,
+            xtol=1e-4,
+            gtol=1e-4,
+            max_nfev=s2_max_nfev,
         )
         best_p = res_s2.x
     except Exception:
@@ -661,7 +728,9 @@ def refine_candidate(
             return np.append(res_vec, reg_scale * (float(p_md[0]) - 1.0))
 
         try:
-            res_md = least_squares(_obj_md, p0_md, bounds=(lo_md, hi_md), method="trf", ftol=1e-4, max_nfev=80)
+            res_md = least_squares(
+                _obj_md, p0_md, bounds=(lo_md, hi_md), method="trf", ftol=1e-4, max_nfev=80
+            )
             p_cand = best_p.copy()
             p_cand[n_cell + 1] = float(res_md.x[1])
             yc_md, _, _ = _eval_opt(p_cand, r_pref=float(res_md.x[0]))
@@ -730,6 +799,8 @@ def refine_candidate(
         "has_structure_factors": has_sf,
         "crystal_system": crystal_system,
         "space_group": space_group,
+        "compute_backend": backend_tag,
+        "compute_device": device_label,
         "cell": {
             "a": round(a_f, 5),
             "b": round(b_f, 5),
@@ -934,4 +1005,110 @@ def refine_multiphase(
         "refined_y": y_fit.tolist(),
         "background_y": bg_curve.tolist(),
         "phases": phases_out,
+    }
+
+
+def extract_candidate_profile_data(
+    x_min: float,
+    x_max: float,
+    candidate: dict[str, Any],
+    anode_wl: float,
+    use_cif: bool = True,
+    allow_cif_download: bool = False,
+    max_reflections: int = 240,
+) -> dict[str, Any] | None:
+    cid = candidate.get("id") if use_cif else None
+    cif_data = (
+        load_cif_reflections(cid, anode_wl, x_max, allow_download=allow_cif_download)
+        if cid is not None
+        else None
+    )
+
+    if cif_data is not None:
+        a0 = cif_data["cell"]["a"]
+        b0 = cif_data["cell"]["b"]
+        c0 = cif_data["cell"]["c"]
+        al0 = cif_data["cell"]["alpha"]
+        be0 = cif_data["cell"]["beta"]
+        ga0 = cif_data["cell"]["gamma"]
+        crystal_system = cif_data["crystal_system"]
+        space_group = cif_data["space_group"]
+        hkl_arr = cif_data["hkl"]
+        f2_mult = cif_data["f2_mult"]
+        has_sf = True
+    else:
+        try:
+            a0 = float(candidate.get("a") if candidate.get("a") is not None else candidate.get("A"))
+            b0 = float(candidate.get("b") if candidate.get("b") is not None else candidate.get("B"))
+            c0 = float(candidate.get("c") if candidate.get("c") is not None else candidate.get("C"))
+            al0 = float(candidate.get("alpha") or candidate.get("Alpha") or 90.0)
+            be0 = float(candidate.get("beta") or candidate.get("Beta") or 90.0)
+            ga0 = float(candidate.get("gamma") or candidate.get("Gamma") or 90.0)
+        except (KeyError, TypeError, ValueError):
+            return None
+        crystal_system = str(candidate.get("crystal_system") or "triclinic")
+        space_group = str(candidate.get("spaceGroup") or candidate.get("space_group") or "")
+        hkl_arr = np.array([])
+        f2_mult = np.array([])
+        has_sf = False
+
+    if _metric_tensor_inv(a0, b0, c0, al0, be0, ga0) is None:
+        return None
+
+    mode = _cell_mode(crystal_system, a0, b0, c0, al0, be0, ga0)
+    cell_p0, _, _ = _pack_cell(mode, a0, b0, c0, al0, be0, ga0, 0.025)
+    n_cell = len(cell_p0)
+
+    if has_sf:
+        tth_arr, w_arr = _reflections_from_hkl(
+            hkl_arr, f2_mult, a0, b0, c0, al0, be0, ga0, anode_wl, x_min, x_max
+        )
+    else:
+        tth_raw, mult_raw = generate_hkl_reflections(a0, b0, c0, al0, be0, ga0, anode_wl, x_max + 2.0)
+        if len(tth_raw) == 0:
+            return None
+        in_scan = (tth_raw >= x_min - 2.0) & (tth_raw <= x_max + 2.0)
+        tth_arr = tth_raw[in_scan]
+        w_arr = mult_raw[in_scan] * _lp_raw(tth_arr) if len(tth_arr) > 0 else np.array([])
+
+    if len(tth_arr) == 0:
+        return None
+
+    max_w = float(np.max(w_arr))
+    if max_w <= 0.0:
+        return None
+
+    w_norm = w_arr / max_w
+    sig_tth = tth_arr[w_norm >= 0.01]
+    n_sig_theor = int(len(np.unique(np.round(sig_tth, 1)))) if len(sig_tth) > 0 else 0
+
+    keep = w_norm >= 0.002
+    tth_keep = tth_arr[keep]
+    w_keep = w_norm[keep]
+    if len(tth_keep) > max_reflections:
+        top_idx = np.argpartition(w_keep, -max_reflections)[-max_reflections:]
+        tth_keep = tth_keep[top_idx]
+        w_keep = w_keep[top_idx]
+
+    order = np.argsort(tth_keep)
+    tth_keep = tth_keep[order]
+    w_keep = w_keep[order]
+
+    return {
+        **candidate,
+        "space_group": space_group or candidate.get("spaceGroup") or "",
+        "crystal_system": crystal_system,
+        "has_structure_factors": has_sf,
+        "n_cell_params": n_cell,
+        "n_sig_theor": n_sig_theor,
+        "cell": {
+            "a": round(a0, 5),
+            "b": round(b0, 5),
+            "c": round(c0, 5),
+            "alpha": round(al0, 3),
+            "beta": round(be0, 3),
+            "gamma": round(ga0, 3),
+        },
+        "tth": np.round(tth_keep, 5).tolist(),
+        "weights": np.round(w_keep, 6).tolist(),
     }
