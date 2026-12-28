@@ -1,5 +1,6 @@
 import { reactive } from 'vue';
 import axios from 'axios';
+import { PY_API_BASE } from './api';
 import { detectWebGpu, type WebGpuStatus } from './webgpuRietveld';
 
 export interface BackendDeviceInfo {
@@ -88,8 +89,8 @@ export async function initWorkbenchTelemetry(): Promise<void> {
 
   const [gpuInfo, devRes, healthRes] = await Promise.all([
     detectWebGpu(),
-    axios.get('http://localhost:8000/api/math/device').catch(() => null),
-    axios.get('http://localhost:8000/health').catch(() => null),
+    axios.get(`${PY_API_BASE}/api/math/device`).catch(() => null),
+    axios.get(`${PY_API_BASE}/health`).catch(() => null),
   ]);
 
   workbenchState.webgpu = gpuInfo;

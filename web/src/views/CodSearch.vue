@@ -3,6 +3,7 @@ import { ref } from 'vue';
 import axios from 'axios';
 import XrdChart from '../components/XrDChart.vue';
 import FormulaText from '../components/FormulaText.vue';
+import { CS_API_BASE, PY_API_BASE } from '../utils/api';
 import { ANODE_SPECS } from '../utils/formatters';
 
 interface SimulatedReflection {
@@ -63,7 +64,7 @@ const search = async () => {
   searching.value = true;
   errorMessage.value = '';
   try {
-    const res = await axios.get(`http://localhost:7071/api/search/${encodeURIComponent(term)}`);
+    const res = await axios.get(`${CS_API_BASE}/api/search/${encodeURIComponent(term)}`);
     results.value = Array.isArray(res.data) ? res.data : [];
     if (results.value.length > 0) {
       await selectEntry(results.value[0]);
@@ -92,7 +93,7 @@ const selectEntry = async (entry: any) => {
   try {
     const gridX = Array.from({ length: 171 }, (_, i) => 5 + i * 0.5);
     const gridY = gridX.map(() => 10);
-    const res = await axios.post('http://localhost:8000/api/math/cif-reflections', {
+    const res = await axios.post(`${PY_API_BASE}/api/math/cif-reflections`, {
       x: gridX,
       y: gridY,
       candidates: [entry],

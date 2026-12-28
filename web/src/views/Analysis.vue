@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import axios from 'axios';
 import XrdChart from '../components/XrDChart.vue';
+import { CS_API_BASE } from '../utils/api';
 import { ANODE_WL_MAP } from '../utils/formatters';
 import { setActiveSample } from '../utils/workbenchState';
 
@@ -70,7 +71,7 @@ const searchInCOD = async () => {
   };
 
   try {
-    const response = await axios.post('http://localhost:7071/api/search/hanawalt', payload);
+    const response = await axios.post(`${CS_API_BASE}/api/search/hanawalt`, payload);
     localStorage.setItem('current_drx_data', JSON.stringify(drxData.value));
     localStorage.setItem('current_candidates_pool', JSON.stringify(response.data || []));
 

@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router';
 import axios from 'axios';
 import XrdChart from '../components/XrDChart.vue';
 import FormulaText from '../components/FormulaText.vue';
+import { CS_API_BASE, PY_API_BASE } from '../utils/api';
 import { ANODE_WL_MAP, formatBackendLabel, formatDuration } from '../utils/formatters';
 import { detectWebGpu, runWebGpuRietveld, type WebGpuStatus } from '../utils/webgpuRietveld';
 import { setActiveSample } from '../utils/workbenchState';
@@ -66,7 +67,7 @@ const loadCurveForCandidate = async (c: any) => {
 
   loadingCurve.value = true;
   try {
-    const res = await axios.post('http://localhost:8000/api/math/simulate-peaks', {
+    const res = await axios.post(`${PY_API_BASE}/api/math/simulate-peaks`, {
       peaks: c.theoreticalPeaks || c.TheoreticalPeaks || [],
       anode: drxData.value.anode || 'Cu',
       tmin: drxData.value.twoTheta[0],
@@ -114,7 +115,7 @@ onMounted(async () => {
 
   const [gpuInfo, devRes] = await Promise.all([
     detectWebGpu(),
-    axios.get('http://localhost:8000/api/math/device').catch(() => null),
+    axios.get(`${PY_API_BASE}/api/math/device`).catch(() => null),
   ]);
   webgpuStatus.value = gpuInfo;
   if (devRes?.data) {
@@ -197,7 +198,7 @@ const runBatchRietveld = async (overrideList?: any[]) => {
         : 'Rietveld Web (CPU Fallback)';
       refiningDetail.value = `Extrayendo reflexiones CIF |F|² (${sourceList.length} candidatos)...`;
 
-      const reflRes = await axios.post('http://localhost:8000/api/math/cif-reflections', {
+      const reflRes = await axios.post(`${PY_API_BASE}/api/math/cif-reflections`, {
         x: drxData.value.twoTheta,
         y: drxData.value.intensity,
         candidates: sourceList,
@@ -232,7 +233,7 @@ const runBatchRietveld = async (overrideList?: any[]) => {
       refiningLabel.value = `Refinamiento Rietveld (${backendBadgeLabel.value})`;
       refiningDetail.value = `Refinando ${sourceList.length} candidatos con factores de estructura CIF |F|²...`;
 
-      const res = await axios.post('http://localhost:8000/api/math/rietveld-pruning', {
+      const res = await axios.post(`${PY_API_BASE}/api/math/rietveld-pruning`, {
         x: drxData.value.twoTheta,
         y: drxData.value.intensity,
         candidates: sourceList,
@@ -284,7 +285,7 @@ const runMultiphaseRietveld = async () => {
   refiningDetail.value = 'Ajustando factores de escala acoplados y celda unitaria por fase...';
 
   try {
-    const res = await axios.post('http://localhost:8000/api/math/rietveld-multiphase', {
+    const res = await axios.post(`${PY_API_BASE}/api/math/rietveld-multiphase`, {
       x: drxData.value.twoTheta,
       y: drxData.value.intensity,
       candidates: toRefine,
@@ -314,7 +315,7 @@ const searchResidualPhase = async () => {
   refiningDetail.value = 'Sustrayendo fase primaria y buscando picos remanentes en índice COD...';
 
   try {
-    const resSpec = await axios.post('http://localhost:8000/api/math/residual-peaks', {
+    const resSpec = await axios.post(`${PY_API_BASE}/api/math/residual-peaks`, {
       x: drxData.value.twoTheta,
       y: drxData.value.intensity,
       refined_y: primary.refined_y,
@@ -330,7 +331,7 @@ const searchResidualPhase = async () => {
       return;
     }
 
-    const searchRes = await axios.post('http://localhost:7071/api/search/hanawalt', {
+    const searchRes = await axios.post(`${CS_API_BASE}/api/search/hanawalt`, {
       dValues,
       x: drxData.value.twoTheta,
       y: resSpec.data.residual_y,

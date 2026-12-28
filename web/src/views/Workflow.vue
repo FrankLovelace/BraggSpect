@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import axios from 'axios';
+import { CS_API_BASE } from '../utils/api';
 import { ANODE_SPECS } from '../utils/formatters';
 import { setActiveSample, workbenchState } from '../utils/workbenchState';
 
@@ -94,7 +95,7 @@ const startAnalysis = async () => {
   formData.append('isStripped', kAlpha2Stripped.value.toString());
 
   try {
-    const response = await axios.post('http://localhost:7071/api/upload', formData, {
+    const response = await axios.post(`${CS_API_BASE}/api/upload`, formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
     });
 
