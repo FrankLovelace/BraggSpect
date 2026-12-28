@@ -264,7 +264,7 @@ const selectEntry = async (entry: any) => {
           </div>
 
           <div v-if="loadingPattern" class="sci-panel p-10 text-center font-mono text-xs text-[var(--text-secondary)]">
-            Calculando reflexiones |F_hkl|² desde archivo CIF local...
+            Calculando reflexiones |F_hkl|² desde CIF (COD / caché)...
           </div>
 
           <XrdChart
