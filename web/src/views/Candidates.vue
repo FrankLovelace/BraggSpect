@@ -1,25 +1,19 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import axios from 'axios';
 import XrdChart from '../components/XrDChart.vue';
+import FormulaText from '../components/FormulaText.vue';
+import { ANODE_WL_MAP, formatBackendLabel, formatDuration } from '../utils/formatters';
 import { detectWebGpu, runWebGpuRietveld, type WebGpuStatus } from '../utils/webgpuRietveld';
-
-const ANODE_WL: Record<string, number> = {
-  Cu: 1.5406,
-  Co: 1.78897,
-  Fe: 1.93604,
-  Mo: 0.7093,
-  Cr: 2.2897,
-  Ag: 0.55941,
-};
+import { setActiveSample } from '../utils/workbenchState';
 
 const router = useRouter();
 const candidates = ref<any[]>([]);
 const rawPool = ref<any[]>([]);
 const drxData = ref<any>(null);
-const selectedCandidate = ref<any>(null);
-const theoreticalData = ref<any>(null);
+const activeCandidate = ref<any>(null);
+const theoreticalData = ref<{ x: number[]; y: number[] } | null>(null);
 const decision = ref<any>(null);
 const multiphaseResult = ref<any>(null);
 
@@ -37,14 +31,16 @@ const lastComputeInfo = ref<{ backend: string; device: string; elapsedMs: number
 const requiredElementsText = ref('');
 const excludedElementsText = ref('');
 
-const isModalOpen = ref(false);
+const isFullscreenOpen = ref(false);
 const isMultiphaseModalOpen = ref(false);
-const loading = ref(false);
+const loadingCurve = ref(false);
 const isRefining = ref(false);
-const refiningLabel = ref('Poda de Rietveld');
-const refiningDetail = ref('Refinando factores de estructura |F|² y simetría cristalina...');
+const refiningLabel = ref('');
+const refiningDetail = ref('');
+const errorMessage = ref('');
 
 const selectedIds = ref<Set<number>>(new Set());
+const simCache = new Map<number, { x: number[]; y: number[] }>();
 
 const parseElementList = (raw: string): string[] =>
   raw
@@ -52,21 +48,68 @@ const parseElementList = (raw: string): string[] =>
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
 
-onMounted(async () => {
-  const state = window.history.state;
+const loadCurveForCandidate = async (c: any) => {
+  activeCandidate.value = c;
+  theoreticalData.value = null;
+  if (!drxData.value || !c) return;
 
-  if (state && state.candidates) {
-    const parsed = typeof state.candidates === 'string'
-      ? JSON.parse(state.candidates)
-      : state.candidates;
-    parsed.sort((a: any, b: any) => (b.matchScore || 0) - (a.matchScore || 0));
-    candidates.value = parsed;
-    rawPool.value = parsed;
+  if (c.is_refined && Array.isArray(c.refined_y) && c.refined_y.length > 0) {
+    theoreticalData.value = { x: drxData.value.twoTheta, y: c.refined_y };
+    return;
   }
 
+  const cached = simCache.get(Number(c.id));
+  if (cached) {
+    theoreticalData.value = cached;
+    return;
+  }
+
+  loadingCurve.value = true;
+  try {
+    const res = await axios.post('http://localhost:8000/api/math/simulate-peaks', {
+      peaks: c.theoreticalPeaks || c.TheoreticalPeaks || [],
+      anode: drxData.value.anode || 'Cu',
+      tmin: drxData.value.twoTheta[0],
+      tmax: drxData.value.twoTheta.at(-1),
+    });
+    if (res.data?.x && res.data?.y) {
+      simCache.set(Number(c.id), res.data);
+      if (activeCandidate.value?.id === c.id) {
+        theoreticalData.value = res.data;
+      }
+    }
+  } catch {
+    theoreticalData.value = null;
+  } finally {
+    loadingCurve.value = false;
+  }
+};
+
+onMounted(async () => {
+  const state = window.history.state;
   const savedData = localStorage.getItem('current_drx_data');
   if (savedData) {
     drxData.value = JSON.parse(savedData);
+    setActiveSample(drxData.value);
+  }
+
+  let initialPool: any[] = [];
+  if (state && state.candidates) {
+    initialPool =
+      typeof state.candidates === 'string' ? JSON.parse(state.candidates) : state.candidates;
+  } else {
+    const savedPool = localStorage.getItem('current_candidates_pool');
+    if (savedPool) {
+      initialPool = JSON.parse(savedPool);
+    }
+  }
+
+  if (Array.isArray(initialPool) && initialPool.length > 0) {
+    initialPool.sort((a: any, b: any) => (b.matchScore || 0) - (a.matchScore || 0));
+    candidates.value = initialPool;
+    rawPool.value = initialPool;
+    initialPool.forEach((c: any) => selectedIds.value.add(c.id));
+    void loadCurveForCandidate(initialPool[0]);
   }
 
   const [gpuInfo, devRes] = await Promise.all([
@@ -85,27 +128,17 @@ onMounted(async () => {
 const backendBadgeLabel = computed(() => {
   const dev = backendDevice.value;
   if (!dev) return 'Python (Detectando...)';
-  if (backendPref.value === 'cpu') return 'CPU (Forzado)';
+  if (backendPref.value === 'cpu') return 'CPU';
   if (dev.gpu_available) {
-    const tag = String(dev.backend || 'gpu').toUpperCase();
-    const vram = dev.vram_gb ? ` (${dev.vram_gb} GB)` : '';
+    const tag = formatBackendLabel(dev.backend);
+    const vram = dev.vram_gb ? ` · ${dev.vram_gb} GB` : '';
     return `${tag} · ${dev.device_name}${vram}`;
   }
   return dev.device_name || 'CPU';
 });
 
-const formatBackendTag = (tag?: string): string => {
-  const t = String(tag || '').toLowerCase();
-  if (t === 'cuda') return 'CUDA';
-  if (t === 'rocm') return 'ROCm';
-  if (t === 'mps') return 'MPS';
-  if (t === 'webgpu') return 'WebGPU';
-  if (t === 'web-cpu') return 'Web-CPU';
-  return 'CPU';
-};
-
-const allSelected = computed(() =>
-  candidates.value.length > 0 && selectedIds.value.size === candidates.value.length
+const allSelected = computed(
+  () => candidates.value.length > 0 && selectedIds.value.size === candidates.value.length,
 );
 
 const toggleSelectAll = () => {
@@ -129,15 +162,19 @@ const addElementFilter = (symbol: string, mode: 'require' | 'exclude') => {
     list.push(symbol);
     target.value = list.join(', ');
   }
-  runBatchRietveld(rawPool.value.length > 0 ? rawPool.value : candidates.value);
+  void runBatchRietveld(rawPool.value.length > 0 ? rawPool.value : candidates.value);
 };
 
 const clearElementFilters = () => {
   requiredElementsText.value = '';
   excludedElementsText.value = '';
+  errorMessage.value = '';
   if (rawPool.value.length > 0) {
     candidates.value = [...rawPool.value];
     decision.value = null;
+    if (candidates.value.length > 0) {
+      void loadCurveForCandidate(candidates.value[0]);
+    }
   }
 };
 
@@ -149,15 +186,16 @@ const runBatchRietveld = async (overrideList?: any[]) => {
   if (!drxData.value || sourceList.length === 0) return;
 
   isRefining.value = true;
+  errorMessage.value = '';
   const anodeName = String(drxData.value.anode || 'Cu');
   const t0 = performance.now();
 
   try {
     if (engineMode.value === 'webgpu') {
       refiningLabel.value = webgpuStatus.value.available
-        ? 'Rietveld WebGPU (Navegador)'
+        ? 'Rietveld WebGPU (WGSL)'
         : 'Rietveld Web (CPU Fallback)';
-      refiningDetail.value = 'Extrayendo reflexiones CIF |F|² desde el servidor...';
+      refiningDetail.value = `Extrayendo reflexiones CIF |F|² (${sourceList.length} candidatos)...`;
 
       const reflRes = await axios.post('http://localhost:8000/api/math/cif-reflections', {
         x: drxData.value.twoTheta,
@@ -176,10 +214,10 @@ const runBatchRietveld = async (overrideList?: any[]) => {
         bgSnip: reflRes.data?.bg_snip || [],
         noiseFloor: Number(reflRes.data?.noise_floor || 0),
         expPeaks: reflRes.data?.exp_peaks || [],
-        anodeWl: ANODE_WL[anodeName] ?? 1.5406,
+        anodeWl: ANODE_WL_MAP[anodeName] ?? 1.5406,
         candidates: extracted,
         onProgress: (done, total, currentName) => {
-          refiningDetail.value = `Shader WGSL (${done + 1}/${total}): ${currentName}`;
+          refiningDetail.value = `Shader WGSL (${Math.min(done + 1, total)}/${total}): ${currentName}`;
         },
       });
 
@@ -192,7 +230,7 @@ const runBatchRietveld = async (overrideList?: any[]) => {
       };
     } else {
       refiningLabel.value = `Refinamiento Rietveld (${backendBadgeLabel.value})`;
-      refiningDetail.value = 'Refinando factores de estructura |F|² y simetría cristalina...';
+      refiningDetail.value = `Refinando ${sourceList.length} candidatos con factores de estructura CIF |F|²...`;
 
       const res = await axios.post('http://localhost:8000/api/math/rietveld-pruning', {
         x: drxData.value.twoTheta,
@@ -218,10 +256,19 @@ const runBatchRietveld = async (overrideList?: any[]) => {
         };
       }
     }
+
     selectedIds.value.clear();
-  } catch (e) {
-    console.error('Rietveld Error:', e);
-    alert('Error crítico en el motor de refinamiento.');
+    if (candidates.value.length > 0) {
+      await loadCurveForCandidate(candidates.value[0]);
+    } else {
+      activeCandidate.value = null;
+      theoreticalData.value = null;
+    }
+  } catch (err: unknown) {
+    const msg = axios.isAxiosError(err)
+      ? String(err.response?.data?.detail || err.message)
+      : 'Error inesperado en el motor Rietveld.';
+    errorMessage.value = `Error en refinamiento Rietveld: ${msg}`;
   } finally {
     isRefining.value = false;
   }
@@ -232,7 +279,9 @@ const runMultiphaseRietveld = async () => {
   const toRefine = candidates.value.filter((c) => selectedIds.value.has(c.id));
 
   isRefining.value = true;
+  errorMessage.value = '';
   refiningLabel.value = `Rietveld Multifase (${toRefine.length} fases)`;
+  refiningDetail.value = 'Ajustando factores de escala acoplados y celda unitaria por fase...';
 
   try {
     const res = await axios.post('http://localhost:8000/api/math/rietveld-multiphase', {
@@ -244,9 +293,11 @@ const runMultiphaseRietveld = async () => {
     });
     multiphaseResult.value = res.data;
     isMultiphaseModalOpen.value = true;
-  } catch (e) {
-    console.error('Multiphase Error:', e);
-    alert('Error ejecutando el refinamiento multifase.');
+  } catch (err: unknown) {
+    const msg = axios.isAxiosError(err)
+      ? String(err.response?.data?.detail || err.message)
+      : 'Error ejecutando el refinamiento multifase.';
+    errorMessage.value = `Error en Rietveld multifase: ${msg}`;
   } finally {
     isRefining.value = false;
   }
@@ -258,7 +309,9 @@ const searchResidualPhase = async () => {
   if (!primary?.refined_y) return;
 
   isRefining.value = true;
-  refiningLabel.value = 'Buscando fase residual en COD';
+  errorMessage.value = '';
+  refiningLabel.value = 'Búsqueda de fase residual';
+  refiningDetail.value = 'Sustrayendo fase primaria y buscando picos remanentes en índice COD...';
 
   try {
     const resSpec = await axios.post('http://localhost:8000/api/math/residual-peaks', {
@@ -273,7 +326,7 @@ const searchResidualPhase = async () => {
       .filter((v: number) => v > 0);
 
     if (dValues.length === 0) {
-      alert('No se detectaron picos residuales suficientes.');
+      errorMessage.value = 'No se detectaron picos residuales significativos sobre el ruido.';
       return;
     }
 
@@ -292,423 +345,599 @@ const searchResidualPhase = async () => {
     selectedIds.value.add(primary.id);
     if (newCands.length > 0) {
       selectedIds.value.add(newCands[0].id);
+      await loadCurveForCandidate(newCands[0]);
     }
-  } catch (e) {
-    console.error('Residual Search Error:', e);
-    alert('No se pudo buscar la fase residual en la COD.');
+  } catch (err: unknown) {
+    const msg = axios.isAxiosError(err) ? err.message : 'Error buscando fase residual en COD.';
+    errorMessage.value = `Error buscando fase residual: ${msg}`;
   } finally {
     isRefining.value = false;
   }
 };
 
-const openComparison = async (c: any) => {
-  if (!drxData.value) return;
-
-  selectedCandidate.value = c;
-  isModalOpen.value = true;
-  loading.value = true;
-  theoreticalData.value = null;
-
-  if (c.is_refined && c.refined_y) {
-    theoreticalData.value = { x: drxData.value.twoTheta, y: c.refined_y };
-    loading.value = false;
-    return;
-  }
-
-  try {
-    const res = await axios.post('http://localhost:8000/api/math/simulate-peaks', {
-      peaks: c.theoreticalPeaks || c.TheoreticalPeaks || [],
-      anode: drxData.value.anode || 'Cu',
-      tmin: drxData.value.twoTheta[0],
-      tmax: drxData.value.twoTheta.at(-1),
-    });
-    theoreticalData.value = res.data;
-  } catch (e) {
-    console.error('Sim-Peaks Error:', e);
-  } finally {
-    loading.value = false;
-  }
-};
-
-const decisionStyle = computed(() => {
+const decisionBannerClass = computed(() => {
   const status = decision.value?.status;
-  if (status === 'CONFIRMED_SINGLE') return 'bg-emerald-950/60 border-emerald-500/60 text-emerald-100';
-  if (status === 'AMBIGUOUS_TIE') return 'bg-amber-950/60 border-amber-500/60 text-amber-100';
-  if (status === 'MULTIPHASE_SUSPECTED') return 'bg-indigo-950/60 border-indigo-500/60 text-indigo-100';
-  return 'bg-red-950/60 border-red-500/60 text-red-100';
+  if (status === 'CONFIRMED_SINGLE') return 'sci-banner-success';
+  if (status === 'AMBIGUOUS_TIE') return 'sci-banner-warning';
+  if (status === 'MULTIPHASE_SUSPECTED') return 'sci-banner-info';
+  return 'sci-banner-error';
 });
 
-const decisionBadge = computed(() => {
+const decisionBadgeClass = computed(() => {
+  const status = decision.value?.status;
+  if (status === 'CONFIRMED_SINGLE') return 'sci-tag-success';
+  if (status === 'AMBIGUOUS_TIE') return 'sci-tag-warning';
+  if (status === 'MULTIPHASE_SUSPECTED') return 'sci-tag-accent';
+  return 'sci-tag-error';
+});
+
+const decisionBadgeText = computed(() => {
   const status = decision.value?.status;
   if (status === 'CONFIRMED_SINGLE') return 'Candidato Único Confirmado';
   if (status === 'AMBIGUOUS_TIE') return 'Empate Físico / Isoestructural';
-  if (status === 'MULTIPHASE_SUSPECTED') return 'Posible Muestra Multifase';
+  if (status === 'MULTIPHASE_SUSPECTED') return 'Muestra Multifase Sospechada';
   return 'Sin Coincidencia Confiable';
+});
+
+const activeCellReadout = computed(() => {
+  const c = activeCandidate.value;
+  if (!c) return [];
+  return [
+    { label: 'a (Å)', val: c.refined_cell?.a ?? c.a, dec: 4 },
+    { label: 'b (Å)', val: c.refined_cell?.b ?? c.b, dec: 4 },
+    { label: 'c (Å)', val: c.refined_cell?.c ?? c.c, dec: 4 },
+    { label: 'α (°)', val: c.refined_cell?.alpha ?? c.alpha ?? 90, dec: 2 },
+    { label: 'β (°)', val: c.refined_cell?.beta ?? c.beta ?? 90, dec: 2 },
+    { label: 'γ (°)', val: c.refined_cell?.gamma ?? c.gamma ?? 90, dec: 2 },
+  ];
 });
 </script>
 
 <template>
-  <div v-if="isRefining" class="fixed inset-0 bg-slate-950/90 z-[200] flex flex-col items-center justify-center backdrop-blur-md">
-    <div class="relative w-32 h-32 mb-10">
-      <div class="absolute inset-0 border-8 border-red-500/10 rounded-full"></div>
-      <div class="absolute inset-0 border-8 border-t-red-600 rounded-full animate-spin"></div>
-      <div class="absolute inset-0 flex items-center justify-center">
-        <span class="text-red-500 font-bold font-mono text-lg animate-pulse">{{ engineMode === 'webgpu' ? 'GPU' : 'CIF' }}</span>
-      </div>
-    </div>
-    <h2 class="text-3xl font-bold text-white mb-2 tracking-tight">{{ refiningLabel }}</h2>
-    <p class="text-slate-400 font-mono text-sm">{{ refiningDetail }}</p>
-  </div>
-
-  <div class="p-8 h-full bg-slate-900 overflow-y-auto relative">
-    <div class="flex flex-wrap justify-between items-center gap-4 mb-6 border-b border-slate-800 pb-6">
+  <div class="h-full flex flex-col overflow-hidden relative">
+    <div class="shrink-0 bg-[var(--bg-surface)] border-b border-[var(--border-subtle)] px-6 py-3.5 flex flex-wrap items-center justify-between gap-4">
       <div>
-        <h1 class="text-4xl font-black text-white tracking-tighter uppercase italic">Candidatos <span class="text-blue-500">Hanawalt</span></h1>
-        <p class="text-slate-500 font-mono text-xs mt-1">Pool deduplicado: {{ candidates.length }} fases únicas</p>
+        <p class="sci-label">Paso 03 · Identificación de Fases y Refinamiento Rietveld</p>
+        <div class="flex flex-wrap items-center gap-3 mt-0.5">
+          <h1 class="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
+            Candidatos y Ajuste de Perfil
+          </h1>
+          <span class="sci-tag tabular-nums">{{ candidates.length }} fases únicas</span>
+          <span v-if="lastComputeInfo" class="sci-tag sci-tag-accent tabular-nums">
+            {{ formatBackendLabel(lastComputeInfo.backend) }} · {{ formatDuration(lastComputeInfo.elapsedMs) }}
+          </span>
+        </div>
       </div>
 
-      <div class="flex flex-wrap items-center gap-3">
-        <button @click="toggleSelectAll" class="px-4 py-2 rounded-lg bg-slate-800 text-slate-300 font-bold hover:bg-slate-700 transition">
-          {{ allSelected ? 'Deseleccionar' : 'Marcar Todos' }}
+      <div class="flex flex-wrap items-center gap-2">
+        <button @click="toggleSelectAll" class="sci-btn sci-btn-secondary">
+          {{ allSelected ? 'Deseleccionar' : 'Marcar todos' }}
         </button>
         <button
           @click="runBatchRietveld()"
-          :disabled="selectedIds.size === 0"
-          class="px-5 py-2.5 rounded-lg bg-red-600 text-white font-black uppercase tracking-wider shadow-lg shadow-red-900/40 hover:bg-red-500 disabled:opacity-30 transition-all"
+          :disabled="selectedIds.size === 0 || isRefining"
+          class="sci-btn sci-btn-primary"
         >
           Refinar Rietveld ({{ selectedIds.size }})
         </button>
         <button
-          v-if="selectedIds.size >= 2"
           @click="runMultiphaseRietveld"
-          class="px-5 py-2.5 rounded-lg bg-indigo-600 text-white font-black uppercase tracking-wider shadow-lg shadow-indigo-900/40 hover:bg-indigo-500 transition-all"
+          :disabled="selectedIds.size < 2 || isRefining"
+          class="sci-btn sci-btn-secondary"
         >
           Multifase ({{ selectedIds.size }})
         </button>
-        <button @click="router.back()" class="ml-2 p-2 text-slate-500 hover:text-white transition">
-          <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+        <button @click="router.push('/analysis')" class="sci-btn sci-btn-ghost">
+          ← Picos
         </button>
       </div>
     </div>
 
-    <div class="mb-4 flex flex-wrap items-center justify-between gap-4 bg-slate-800/40 border border-slate-800 rounded-2xl p-4">
-      <div class="flex flex-wrap items-center gap-3">
-        <span class="text-[10px] font-black uppercase tracking-widest text-slate-400">Motor Rietveld</span>
-        <div class="inline-flex rounded-xl bg-slate-950 p-1 border border-slate-700/80">
-          <button
-            @click="engineMode = 'backend'"
-            :class="[
-              'px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-2',
-              engineMode === 'backend' ? 'bg-blue-600 text-white shadow' : 'text-slate-400 hover:text-white'
-            ]"
-          >
-            <span :class="['w-2 h-2 rounded-full', backendDevice?.gpu_available ? 'bg-emerald-400' : 'bg-slate-400']"></span>
-            <span>Servidor: {{ backendBadgeLabel }}</span>
-          </button>
-          <button
-            @click="engineMode = 'webgpu'"
-            :class="[
-              'px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-2',
-              engineMode === 'webgpu' ? 'bg-purple-600 text-white shadow' : 'text-slate-400 hover:text-white'
-            ]"
-          >
-            <span :class="['w-2 h-2 rounded-full', webgpuStatus.available ? 'bg-emerald-400' : 'bg-amber-400']"></span>
-            <span>{{ webgpuStatus.available ? webgpuStatus.label : 'WebGPU (Fallback CPU)' }}</span>
-          </button>
-        </div>
-
-        <div v-if="engineMode === 'backend' && backendDevice?.gpu_available" class="inline-flex rounded-lg bg-slate-950 p-0.5 border border-slate-700/70">
-          <button
-            @click="backendPref = 'auto'"
-            :class="['px-2.5 py-1 rounded text-[11px] font-mono font-bold transition', backendPref === 'auto' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white']"
-          >
-            GPU ({{ String(backendDevice.backend || 'gpu').toUpperCase() }})
-          </button>
-          <button
-            @click="backendPref = 'cpu'"
-            :class="['px-2.5 py-1 rounded text-[11px] font-mono font-bold transition', backendPref === 'cpu' ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-white']"
-          >
-            CPU
-          </button>
-        </div>
+    <div
+      v-if="isRefining"
+      class="shrink-0 px-6 py-2.5 bg-[var(--accent-tint)] border-b border-[var(--border-subtle)] flex items-center justify-between gap-4"
+    >
+      <div class="flex items-center gap-3 min-w-0">
+        <span class="w-2 h-2 bg-[var(--accent)] animate-pulse shrink-0"></span>
+        <span class="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">{{ refiningLabel }}</span>
+        <span class="text-[12px] font-mono text-[var(--text-secondary)] truncate hidden md:inline">{{ refiningDetail }}</span>
       </div>
-
-      <div v-if="lastComputeInfo" class="text-[11px] font-mono text-slate-300 bg-slate-950/70 border border-slate-700/70 px-3 py-1.5 rounded-lg">
-        Último cálculo: <b class="text-emerald-400">{{ formatBackendTag(lastComputeInfo.backend) }}</b> · {{ lastComputeInfo.device }} · {{ lastComputeInfo.elapsedMs >= 1000 ? `${(lastComputeInfo.elapsedMs / 1000).toFixed(2)} s` : `${lastComputeInfo.elapsedMs} ms` }}
-      </div>
+      <span class="font-mono text-[11px] uppercase tracking-wider text-[var(--accent-text)] shrink-0">Procesando</span>
     </div>
 
-    <div class="mb-6 grid grid-cols-1 md:grid-cols-3 gap-4 bg-slate-800/40 border border-slate-800 rounded-2xl p-4">
-      <div>
-        <label class="block text-[10px] font-black uppercase tracking-widest text-slate-400 mb-1">Elementos Requeridos (XRF/EDS)</label>
-        <input
-          v-model="requiredElementsText"
-          placeholder="Ej. Si, O"
-          class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white font-mono focus:outline-none focus:border-blue-500"
-        />
+    <div class="flex-1 overflow-y-auto p-5 space-y-4">
+      <div v-if="errorMessage" class="sci-banner sci-banner-error">
+        <span class="text-[13px]">{{ errorMessage }}</span>
+        <button @click="errorMessage = ''" class="sci-btn sci-btn-ghost h-6 px-2 text-xs">Cerrar</button>
       </div>
-      <div>
-        <label class="block text-[10px] font-black uppercase tracking-widest text-slate-400 mb-1">Elementos Excluidos</label>
-        <input
-          v-model="excludedElementsText"
-          placeholder="Ej. Al, P, Co, Cr"
-          class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white font-mono focus:outline-none focus:border-red-500"
-        />
-      </div>
-      <div class="flex items-end gap-2">
-        <button
-          @click="runBatchRietveld(rawPool.length ? rawPool : candidates)"
-          :disabled="candidates.length === 0"
-          class="flex-1 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-bold transition disabled:opacity-40"
-        >
-          Aplicar Filtro + Refinar
-        </button>
-        <button
-          @click="clearElementFilters"
-          class="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm font-bold transition"
-        >
-          Limpiar
-        </button>
-      </div>
-    </div>
 
-    <div v-if="decision" :class="['mb-8 p-5 rounded-2xl border-2', decisionStyle]">
-      <div class="flex flex-wrap justify-between items-start gap-4">
-        <div>
-          <span class="text-[10px] font-black uppercase tracking-widest px-2.5 py-1 rounded-full bg-black/30 border border-white/15">
-            {{ decisionBadge }}
-          </span>
-          <p class="mt-3 text-base font-bold">{{ decision.message }}</p>
+      <div class="sci-panel p-3.5 grid grid-cols-1 xl:grid-cols-12 gap-4 items-end">
+        <div class="xl:col-span-6 space-y-1.5">
+          <p class="sci-label">Motor de Cómputo (CUDA / ROCm / WebGPU)</p>
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="inline-flex border border-[var(--border-strong)] bg-[var(--bg-canvas)]">
+              <button
+                @click="engineMode = 'backend'"
+                :class="[
+                  'h-8 px-3 text-[12px] font-mono flex items-center gap-2 cursor-pointer transition-colors',
+                  engineMode === 'backend'
+                    ? 'bg-[var(--accent)] text-white font-medium'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                ]"
+              >
+                <span
+                  :class="[
+                    'w-1.5 h-1.5 rounded-full',
+                    engineMode === 'backend'
+                      ? 'bg-white'
+                      : backendDevice?.gpu_available
+                        ? 'bg-[#198038]'
+                        : 'bg-[#8d8d8d]'
+                  ]"
+                ></span>
+                <span class="max-w-[230px] truncate">Servidor: {{ backendBadgeLabel }}</span>
+              </button>
+
+              <button
+                @click="engineMode = 'webgpu'"
+                :class="[
+                  'h-8 px-3 text-[12px] font-mono flex items-center gap-2 border-l border-[var(--border-strong)] cursor-pointer transition-colors',
+                  engineMode === 'webgpu'
+                    ? 'bg-[var(--accent)] text-white font-medium'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                ]"
+              >
+                <span
+                  :class="[
+                    'w-1.5 h-1.5 rounded-full',
+                    engineMode === 'webgpu'
+                      ? 'bg-white'
+                      : webgpuStatus.available
+                        ? 'bg-[#198038]'
+                        : 'bg-[#b28600]'
+                  ]"
+                ></span>
+                <span class="max-w-[220px] truncate">
+                  {{ webgpuStatus.available ? webgpuStatus.label : 'WebGPU (Fallback CPU)' }}
+                </span>
+              </button>
+            </div>
+
+            <div
+              v-if="engineMode === 'backend' && backendDevice?.gpu_available"
+              class="inline-flex border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[11px] font-mono"
+            >
+              <button
+                @click="backendPref = 'auto'"
+                :class="[
+                  'h-8 px-2.5 cursor-pointer transition-colors',
+                  backendPref === 'auto'
+                    ? 'bg-[var(--bg-shell)] text-white font-medium'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                ]"
+              >
+                {{ formatBackendLabel(backendDevice.backend) }}
+              </button>
+              <button
+                @click="backendPref = 'cpu'"
+                :class="[
+                  'h-8 px-2.5 border-l border-[var(--border-subtle)] cursor-pointer transition-colors',
+                  backendPref === 'cpu'
+                    ? 'bg-[var(--bg-shell)] text-white font-medium'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                ]"
+              >
+                CPU
+              </button>
+            </div>
+          </div>
         </div>
 
-        <div v-if="decision.status === 'MULTIPHASE_SUSPECTED'" class="flex items-center gap-2">
-          <button
-            @click="searchResidualPhase"
-            class="px-4 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white font-bold text-sm transition shadow-lg"
-          >
+        <div class="xl:col-span-6 grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+          <div class="sm:col-span-4">
+            <label class="sci-label block mb-1">Requeridos (XRF/EDS)</label>
+            <input v-model="requiredElementsText" placeholder="Ej. Si, O" class="sci-input font-mono" />
+          </div>
+          <div class="sm:col-span-4">
+            <label class="sci-label block mb-1">Excluidos</label>
+            <input v-model="excludedElementsText" placeholder="Ej. Al, P, Cr" class="sci-input font-mono" />
+          </div>
+          <div class="sm:col-span-4 flex items-center gap-1.5">
+            <button
+              @click="runBatchRietveld(rawPool.length ? rawPool : candidates)"
+              :disabled="candidates.length === 0 || isRefining"
+              class="sci-btn sci-btn-primary flex-1"
+            >
+              Aplicar
+            </button>
+            <button @click="clearElementFilters" class="sci-btn sci-btn-secondary">
+              Limpiar
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="decision" :class="['sci-banner', decisionBannerClass]">
+        <div class="space-y-1.5 min-w-0 flex-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <span :class="['sci-tag font-sans font-semibold', decisionBadgeClass]">
+              {{ decisionBadgeText }}
+            </span>
+            <span v-if="decision.confidence != null" class="sci-tag tabular-nums">
+              FOM {{ Number(decision.confidence).toFixed(1) }}%
+            </span>
+            <span v-if="decision.fom_margin != null" class="sci-tag tabular-nums">
+              ΔFOM +{{ Number(decision.fom_margin).toFixed(1) }}
+            </span>
+          </div>
+          <p class="text-[13px] font-medium text-[var(--text-primary)]">{{ decision.message }}</p>
+
+          <div v-if="decision.distinguishing_elements?.length" class="pt-1 flex flex-wrap items-center gap-2">
+            <span class="text-[11px] font-mono text-[var(--text-secondary)]">Desempatar por elemento:</span>
+            <div
+              v-for="el in decision.distinguishing_elements"
+              :key="el"
+              class="inline-flex items-center border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[11px] font-mono"
+            >
+              <span class="px-2 py-0.5 font-semibold text-[var(--text-primary)]">{{ el }}</span>
+              <button
+                @click="addElementFilter(el, 'require')"
+                class="px-2 py-0.5 border-l border-[var(--border-subtle)] text-[var(--support-success)] hover:bg-[var(--support-success-bg)] cursor-pointer"
+              >
+                + Presente
+              </button>
+              <button
+                @click="addElementFilter(el, 'exclude')"
+                class="px-2 py-0.5 border-l border-[var(--border-subtle)] text-[var(--support-error)] hover:bg-[var(--support-error-bg)] cursor-pointer"
+              >
+                − Ausente
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="decision.status === 'MULTIPHASE_SUSPECTED'" class="shrink-0">
+          <button @click="searchResidualPhase" :disabled="isRefining" class="sci-btn sci-btn-primary">
             Buscar Fase Residual ({{ decision.residual_peaks?.length || 0 }} picos)
           </button>
         </div>
       </div>
 
-      <div v-if="decision.distinguishing_elements?.length" class="mt-4 flex flex-wrap items-center gap-2">
-        <span class="text-xs font-mono opacity-80">Desempatar por elemento:</span>
-        <div v-for="el in decision.distinguishing_elements" :key="el" class="inline-flex items-center gap-1 bg-black/30 rounded-lg px-2 py-1 border border-white/10">
-          <span class="font-mono font-bold text-xs px-1">{{ el }}</span>
-          <button @click="addElementFilter(el, 'require')" class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-600/80 hover:bg-emerald-500 text-white font-bold">
-            + Presente
-          </button>
-          <button @click="addElementFilter(el, 'exclude')" class="text-[10px] px-1.5 py-0.5 rounded bg-red-600/80 hover:bg-red-500 text-white font-bold">
-            - Ausente
-          </button>
-        </div>
+      <div v-if="candidates.length === 0" class="sci-panel p-10 text-center max-w-lg mx-auto">
+        <p class="text-[15px] font-semibold text-[var(--text-primary)]">Sin candidatos disponibles</p>
+        <p class="text-[13px] text-[var(--text-secondary)] mt-1 mb-4">
+          Ejecuta Search-Match desde la vista de difractograma o limpia los filtros elementales activos.
+        </p>
+        <button v-if="rawPool.length > 0" @click="clearElementFilters" class="sci-btn sci-btn-primary">
+          Restaurar candidatos
+        </button>
+        <router-link v-else to="/analysis" class="sci-btn sci-btn-primary no-underline">
+          Ir a Difractograma
+        </router-link>
+      </div>
+
+      <div v-else class="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+        <section class="xl:col-span-5 sci-panel overflow-hidden">
+          <div class="sci-panel-header">
+            <span class="sci-label">Tabla de Candidatos</span>
+            <span class="font-mono text-[11px] text-[var(--text-muted)]">Clic para inspeccionar perfil</span>
+          </div>
+
+          <div class="max-h-[680px] overflow-y-auto overflow-x-auto">
+            <table class="sci-table">
+              <thead>
+                <tr>
+                  <th class="w-9 text-center">
+                    <input
+                      type="checkbox"
+                      :checked="allSelected"
+                      @change="toggleSelectAll"
+                      class="accent-[var(--accent)] cursor-pointer"
+                    />
+                  </th>
+                  <th class="w-10">#</th>
+                  <th>Fase / COD</th>
+                  <th class="w-20 text-right">FOM</th>
+                  <th class="w-16 text-right">R'wp</th>
+                  <th class="w-16 text-right">R²</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="(c, idx) in candidates"
+                  :key="c.id"
+                  @click="loadCurveForCandidate(c)"
+                  :class="[
+                    'cursor-pointer',
+                    activeCandidate?.id === c.id ? 'is-active' : '',
+                    decision?.winner_id === c.id && decision?.status === 'CONFIRMED_SINGLE'
+                      ? 'border-l-[3px] border-l-[var(--support-success)]'
+                      : ''
+                  ]"
+                >
+                  <td class="text-center" @click.stop>
+                    <input
+                      type="checkbox"
+                      :checked="selectedIds.has(c.id)"
+                      @change="(e) => toggleCandidate(c.id, e)"
+                      class="accent-[var(--accent)] cursor-pointer"
+                    />
+                  </td>
+                  <td class="font-mono tabular-nums text-[var(--text-muted)] text-[11.5px]">
+                    {{ String(idx + 1).padStart(2, '0') }}
+                  </td>
+                  <td class="min-w-[180px]">
+                    <div class="flex items-baseline gap-2">
+                      <span class="font-mono font-semibold text-[13px] text-[var(--text-primary)]">
+                        <FormulaText :formula="c.formula" />
+                      </span>
+                      <span class="text-[11.5px] text-[var(--text-secondary)] truncate max-w-[135px]">
+                        {{ c.name || '' }}
+                      </span>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-1 mt-1">
+                      <span class="sci-tag text-[10px]">{{ c.id }}</span>
+                      <span v-if="c.space_group || c.spaceGroup" class="sci-tag text-[10px]">
+                        {{ c.space_group || c.spaceGroup }}
+                      </span>
+                      <span v-if="(c.cluster_size || c.clusterSize || 1) > 1" class="sci-tag text-[10px]">
+                        ×{{ c.cluster_size || c.clusterSize }}
+                      </span>
+                      <span v-if="c.has_structure_factors" class="sci-tag sci-tag-success text-[10px]">|F|²</span>
+                      <span v-if="c.is_refined && c.compute_backend" class="sci-tag sci-tag-accent text-[10px]">
+                        {{ formatBackendLabel(c.compute_backend) }}
+                      </span>
+                    </div>
+                  </td>
+                  <td class="font-mono tabular-nums text-right font-semibold">
+                    <span
+                      :class="[
+                        (c.matchScore || 0) >= 80
+                          ? 'text-[var(--support-success)]'
+                          : (c.matchScore || 0) >= 60
+                            ? 'text-[var(--support-warning)]'
+                            : 'text-[var(--text-secondary)]'
+                      ]"
+                    >
+                      {{ (c.matchScore || 0).toFixed(1) }}%
+                    </span>
+                  </td>
+                  <td class="font-mono tabular-nums text-right text-[12px] text-[var(--text-secondary)]">
+                    {{ c.is_refined && c.details?.r_wp_net != null ? `${Number(c.details.r_wp_net).toFixed(1)}` : '—' }}
+                  </td>
+                  <td class="font-mono tabular-nums text-right text-[12px] text-[var(--text-secondary)]">
+                    {{ c.is_refined && c.details?.profile_r2 != null ? Number(c.details.profile_r2).toFixed(3) : '—' }}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="xl:col-span-7 sci-panel overflow-hidden">
+          <div v-if="!activeCandidate" class="p-12 text-center text-[var(--text-muted)] text-sm">
+            Selecciona un candidato de la tabla para inspeccionar su ajuste Rietveld.
+          </div>
+
+          <template v-else>
+            <div class="sci-panel-header flex-wrap">
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-semibold text-[15px] text-[var(--text-primary)] truncate">
+                    {{ activeCandidate.name || 'Fase Cristalina' }}
+                  </span>
+                  <span class="font-mono text-[13px] text-[var(--accent-text)] font-medium">
+                    <FormulaText :formula="activeCandidate.formula" />
+                  </span>
+                  <span class="sci-tag">COD {{ activeCandidate.id }}</span>
+                  <span v-if="activeCandidate.space_group || activeCandidate.spaceGroup" class="sci-tag">
+                    {{ activeCandidate.space_group || activeCandidate.spaceGroup }}
+                  </span>
+                  <span v-if="activeCandidate.crystal_system" class="sci-tag">
+                    {{ activeCandidate.crystal_system }}
+                  </span>
+                </div>
+              </div>
+
+              <button @click="isFullscreenOpen = true" class="sci-btn sci-btn-secondary h-7 px-2.5 text-xs">
+                Ampliar gráfica
+              </button>
+            </div>
+
+            <div class="p-4 space-y-4">
+              <div v-if="loadingCurve" class="border border-[var(--border-subtle)] bg-[var(--bg-canvas)] h-[380px] flex items-center justify-center font-mono text-xs text-[var(--text-secondary)]">
+                Generando perfil de comparación...
+              </div>
+
+              <XrdChart
+                v-else-if="drxData"
+                :two-theta="drxData.twoTheta"
+                :intensity="drxData.intensity"
+                :theoretical-data="theoreticalData"
+                :title="`COD ${activeCandidate.id} — ${activeCandidate.formula || ''}`"
+                :height="390"
+                :show-residual="Boolean(activeCandidate.is_refined)"
+              />
+
+              <div v-if="activeCandidate.is_refined" class="border border-[var(--border-subtle)]">
+                <div class="px-3 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] flex items-center justify-between">
+                  <span class="sci-label">Métricas Físicas de Ajuste</span>
+                  <span class="font-mono text-[11px] text-[var(--text-muted)]">
+                    {{ activeCandidate.compute_device || formatBackendLabel(activeCandidate.compute_backend) }}
+                  </span>
+                </div>
+                <div class="grid grid-cols-3 sm:grid-cols-6 divide-x divide-y sm:divide-y-0 divide-[var(--border-subtle)]">
+                  <div class="p-3">
+                    <p class="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">R'wp neto</p>
+                    <p class="font-mono text-[15px] font-semibold text-[var(--support-success)] tabular-nums mt-0.5">
+                      {{ Number(activeCandidate.details?.r_wp_net ?? 0).toFixed(1) }}%
+                    </p>
+                  </div>
+                  <div class="p-3">
+                    <p class="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">R² Perfil</p>
+                    <p class="font-mono text-[15px] font-semibold text-[var(--accent-text)] tabular-nums mt-0.5">
+                      {{ Number(activeCandidate.details?.profile_r2 ?? 0).toFixed(3) }}
+                    </p>
+                  </div>
+                  <div class="p-3">
+                    <p class="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Cobertura</p>
+                    <p class="font-mono text-[15px] font-semibold text-[var(--text-primary)] tabular-nums mt-0.5">
+                      {{ ((activeCandidate.details?.exp_coverage || 0) * 100).toFixed(0) }}%
+                    </p>
+                  </div>
+                  <div class="p-3">
+                    <p class="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Fantasmas</p>
+                    <p class="font-mono text-[15px] font-semibold text-[var(--text-primary)] tabular-nums mt-0.5">
+                      {{ ((activeCandidate.details?.ghost_fraction || 0) * 100).toFixed(1) }}%
+                    </p>
+                  </div>
+                  <div class="p-3">
+                    <p class="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Zero-Shift</p>
+                    <p class="font-mono text-[15px] font-semibold text-[var(--text-primary)] tabular-nums mt-0.5">
+                      {{ Number(activeCandidate.details?.zero_shift ?? 0).toFixed(3) }}°
+                    </p>
+                  </div>
+                  <div class="p-3">
+                    <p class="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Textura r</p>
+                    <p class="font-mono text-[15px] font-semibold text-[var(--text-primary)] tabular-nums mt-0.5">
+                      {{ Number(activeCandidate.details?.r_pref ?? 1).toFixed(2) }}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div v-else class="sci-banner sci-banner-info">
+                <p class="text-[12.5px] text-[var(--text-primary)]">
+                  Perfil preliminar por picos Hanawalt. Ejecuta <b>Refinar Rietveld</b> para ajustar celda unitaria, Caglioti y factores de estructura |F|².
+                </p>
+              </div>
+
+              <div class="border border-[var(--border-subtle)]">
+                <div class="px-3 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] flex items-center justify-between">
+                  <span class="sci-label">
+                    {{ activeCandidate.is_refined ? 'Celda Unitaria Refinada' : 'Celda Unitaria de Referencia (COD)' }}
+                  </span>
+                  <span class="font-mono text-[11px] text-[var(--text-muted)]">Å / °</span>
+                </div>
+                <div class="grid grid-cols-3 sm:grid-cols-6 divide-x divide-y sm:divide-y-0 divide-[var(--border-subtle)]">
+                  <div v-for="cell in activeCellReadout" :key="cell.label" class="p-2.5">
+                    <p class="text-[10px] font-mono text-[var(--text-muted)]">{{ cell.label }}</p>
+                    <p class="font-mono text-[13px] font-medium text-[var(--text-primary)] tabular-nums mt-0.5">
+                      {{ cell.val != null ? Number(cell.val).toFixed(cell.dec) : '—' }}
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </template>
+        </section>
       </div>
     </div>
 
-    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-      <div
-        v-for="c in candidates"
-        :key="c.id"
-        @click="openComparison(c)"
-        :class="[
-          'group p-5 rounded-2xl border-2 transition-all duration-300 relative overflow-hidden cursor-pointer',
-          decision?.winner_id === c.id && decision?.status === 'CONFIRMED_SINGLE'
-            ? 'bg-emerald-600/10 border-emerald-500 shadow-2xl shadow-emerald-900/30'
-            : selectedIds.has(c.id)
-              ? 'bg-blue-600/10 border-blue-500 shadow-2xl shadow-blue-900/20'
-              : 'bg-slate-800/40 border-slate-800 hover:border-slate-600'
-        ]"
-      >
-        <div class="absolute top-4 left-4 z-10" @click.stop>
-          <input
-            type="checkbox"
-            :checked="selectedIds.has(c.id)"
-            @change="(e) => toggleCandidate(c.id, e)"
-            class="w-5 h-5 rounded border-slate-700 bg-slate-900 text-blue-500 focus:ring-0 cursor-pointer"
+    <div
+      v-if="isFullscreenOpen && activeCandidate && drxData"
+      class="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-6"
+      @click.self="isFullscreenOpen = false"
+    >
+      <div class="sci-panel w-full max-w-[1400px] max-h-[92vh] flex flex-col overflow-hidden">
+        <div class="sci-panel-header">
+          <div class="flex items-center gap-3">
+            <span class="font-semibold text-[15px]">{{ activeCandidate.name || activeCandidate.formula }}</span>
+            <span class="font-mono text-xs text-[var(--accent-text)]">
+              <FormulaText :formula="activeCandidate.formula" />
+            </span>
+            <span class="sci-tag">COD {{ activeCandidate.id }}</span>
+          </div>
+          <button @click="isFullscreenOpen = false" class="sci-btn sci-btn-secondary h-7 px-2.5 text-xs">
+            Cerrar (Esc)
+          </button>
+        </div>
+        <div class="p-4 overflow-y-auto">
+          <XrdChart
+            :two-theta="drxData.twoTheta"
+            :intensity="drxData.intensity"
+            :theoretical-data="theoreticalData"
+            :title="`COD ${activeCandidate.id} — ${activeCandidate.formula || ''}`"
+            :height="560"
+            :show-residual="Boolean(activeCandidate.is_refined)"
           />
         </div>
-
-        <div class="absolute top-4 right-4 text-right">
-          <p class="text-[10px] text-slate-500 font-black uppercase">{{ c.is_refined ? 'Confianza (FOM)' : 'Match Search' }}</p>
-          <p :class="['text-2xl font-black italic leading-none', (c.matchScore || 0) >= 80 ? 'text-green-400' : ((c.matchScore || 0) >= 55 ? 'text-yellow-400' : 'text-orange-600')]">
-            {{ (c.matchScore || 0).toFixed(1) }}%
-          </p>
-        </div>
-
-        <div class="mt-6 ml-2">
-          <div class="flex flex-wrap items-center gap-1.5">
-            <span class="text-[10px] font-mono text-blue-400 bg-blue-500/10 px-2 py-0.5 rounded">COD: {{ c.id }}</span>
-            <span v-if="c.space_group || c.spaceGroup" class="text-[10px] font-mono text-purple-300 bg-purple-500/15 px-2 py-0.5 rounded">
-              {{ c.space_group || c.spaceGroup }}
-            </span>
-            <span v-if="(c.cluster_size || c.clusterSize || 1) > 1" class="text-[10px] font-mono text-slate-300 bg-slate-700/70 px-2 py-0.5 rounded">
-              {{ c.cluster_size || c.clusterSize }} variantes
-            </span>
-            <span v-if="c.has_structure_factors" class="text-[10px] font-mono text-emerald-300 bg-emerald-500/15 px-2 py-0.5 rounded">
-              CIF |F|²
-            </span>
-            <span v-if="c.is_refined && c.compute_backend" class="text-[10px] font-mono text-cyan-300 bg-cyan-500/15 px-2 py-0.5 rounded">
-              {{ formatBackendTag(c.compute_backend) }}
-            </span>
-          </div>
-
-          <h3 class="text-xl font-bold text-white mt-2 leading-tight truncate pr-16">{{ c.name || 'Fase Desconocida' }}</h3>
-          <p class="text-xs text-slate-400 font-mono italic mb-4">{{ c.formula }}</p>
-
-          <div class="flex gap-4 text-[11px] font-mono text-slate-500 border-t border-slate-700/50 pt-4">
-            <span>a: <b class="text-slate-300">{{ (c.refined_cell?.a ?? c.a)?.toFixed(2) }}</b></span>
-            <span>b: <b class="text-slate-300">{{ (c.refined_cell?.b ?? c.b)?.toFixed(2) }}</b></span>
-            <span>c: <b class="text-slate-300">{{ (c.refined_cell?.c ?? c.c)?.toFixed(2) }}</b></span>
-          </div>
-
-          <div v-if="c.is_refined" class="mt-4 grid grid-cols-3 gap-2 p-3 bg-slate-950/50 rounded-xl border border-blue-500/20">
-            <div class="flex flex-col">
-              <span class="text-[9px] text-slate-500 uppercase">R'wp</span>
-              <span class="text-xs font-bold text-emerald-400">{{ c.details?.r_wp_net?.toFixed(1) }}%</span>
-            </div>
-            <div class="flex flex-col">
-              <span class="text-[9px] text-slate-500 uppercase">R² Perfil</span>
-              <span class="text-xs font-bold text-blue-400">{{ c.details?.profile_r2?.toFixed(3) }}</span>
-            </div>
-            <div class="flex flex-col">
-              <span class="text-[9px] text-slate-500 uppercase">Cobertura</span>
-              <span class="text-xs font-bold text-amber-300">{{ ((c.details?.exp_coverage || 0) * 100).toFixed(0) }}%</span>
-            </div>
-          </div>
-        </div>
       </div>
     </div>
 
-    <div v-if="isModalOpen && selectedCandidate" class="fixed inset-0 z-[210] flex items-center justify-center p-6 bg-slate-950/90 backdrop-blur-sm">
-      <div class="bg-slate-900 border border-slate-700 w-full max-w-6xl max-h-[95vh] rounded-3xl shadow-2xl flex flex-col overflow-hidden">
-        <div class="p-6 border-b border-slate-800 flex justify-between items-center bg-slate-800/20">
+    <div
+      v-if="isMultiphaseModalOpen && multiphaseResult && drxData"
+      class="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-6"
+      @click.self="isMultiphaseModalOpen = false"
+    >
+      <div class="sci-panel w-full max-w-[1360px] max-h-[92vh] flex flex-col overflow-hidden">
+        <div class="sci-panel-header">
           <div>
-            <div class="flex items-center gap-3">
-              <h2 class="text-3xl font-black text-white tracking-tighter">{{ selectedCandidate?.name }}</h2>
-              <span v-if="selectedCandidate?.has_structure_factors" class="text-[10px] bg-emerald-500/20 text-emerald-300 px-2 py-1 rounded-full font-bold border border-emerald-500/30 uppercase tracking-widest">
-                Rietveld CIF |F|²
+            <p class="sci-label">Análisis Cuantitativo de Fases (QPA)</p>
+            <div class="flex flex-wrap items-center gap-3 mt-0.5">
+              <span class="font-semibold text-[16px]">Refinamiento Rietveld Multifase</span>
+              <span class="sci-tag sci-tag-success tabular-nums">R'wp {{ multiphaseResult.r_wp_net }}%</span>
+              <span class="sci-tag sci-tag-accent tabular-nums">R² {{ multiphaseResult.profile_r2 }}</span>
+              <span class="sci-tag tabular-nums">
+                Cobertura {{ ((multiphaseResult.exp_coverage || 0) * 100).toFixed(0) }}%
               </span>
             </div>
-            <p class="text-sm text-slate-400 font-mono mt-1">
-              {{ selectedCandidate?.formula }} | COD ID: {{ selectedCandidate?.id }}
-              <span v-if="selectedCandidate?.space_group"> | {{ selectedCandidate.space_group }} ({{ selectedCandidate.crystal_system }})</span>
-            </p>
           </div>
-          <button @click="isModalOpen = false" class="text-slate-500 hover:text-white transition p-2">
-            <svg class="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+          <button @click="isMultiphaseModalOpen = false" class="sci-btn sci-btn-secondary h-7 px-2.5 text-xs">
+            Cerrar
           </button>
         </div>
 
-        <div class="p-8 overflow-y-auto">
-          <div class="bg-slate-950 p-6 rounded-2xl border border-slate-800 shadow-inner relative">
-            <div v-if="loading" class="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/60 z-10 rounded-2xl">
-              <div class="w-10 h-10 border-4 border-blue-500/20 border-t-blue-500 rounded-full animate-spin mb-4"></div>
-              <span class="text-blue-400 font-bold font-mono text-xs uppercase tracking-widest">Generando Perfil...</span>
-            </div>
+        <div class="p-5 overflow-y-auto space-y-5">
+          <XrdChart
+            :two-theta="drxData.twoTheta"
+            :intensity="drxData.intensity"
+            :theoretical-data="{ x: drxData.twoTheta, y: multiphaseResult.refined_y }"
+            title="Ajuste Combinado Multifase"
+            :height="420"
+            :show-residual="true"
+          />
 
-            <XrdChart
-              v-if="drxData && !loading"
-              :two-theta="drxData.twoTheta"
-              :intensity="drxData.intensity"
-              :theoretical-data="theoreticalData"
-            />
-          </div>
-
-          <div class="grid grid-cols-1 md:grid-cols-3 gap-8 mt-8">
-            <div class="bg-slate-800/30 p-5 rounded-2xl border border-slate-700/50">
-              <h4 class="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-4">Celda Refinada (Å / °)</h4>
-              <div class="grid grid-cols-3 gap-4">
-                <div
-                  v-for="(v, k) in {
-                    a: selectedCandidate.refined_cell?.a ?? selectedCandidate.a,
-                    b: selectedCandidate.refined_cell?.b ?? selectedCandidate.b,
-                    c: selectedCandidate.refined_cell?.c ?? selectedCandidate.c,
-                    α: selectedCandidate.refined_cell?.alpha ?? selectedCandidate.alpha,
-                    β: selectedCandidate.refined_cell?.beta ?? selectedCandidate.beta,
-                    γ: selectedCandidate.refined_cell?.gamma ?? selectedCandidate.gamma
-                  }"
-                  :key="k"
-                >
-                  <p class="text-[10px] text-slate-500 uppercase">{{ k }}</p>
-                  <p class="text-lg font-mono text-white">{{ v ? Number(v).toFixed(3) : '90.000' }}</p>
-                </div>
-              </div>
-            </div>
-
-            <div class="bg-slate-800/30 p-5 rounded-2xl border border-slate-700/50 col-span-2">
-              <h4 class="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-4">Métricas de Calidad del Ajuste</h4>
-              <div v-if="selectedCandidate.is_refined" class="grid grid-cols-3 md:grid-cols-6 gap-4">
-                <div>
-                  <p class="text-[9px] text-slate-500 uppercase">R'wp (neto)</p>
-                  <p class="text-xl font-bold text-emerald-400">{{ selectedCandidate.details?.r_wp_net?.toFixed(1) }}%</p>
-                </div>
-                <div>
-                  <p class="text-[9px] text-slate-500 uppercase">R² Perfil</p>
-                  <p class="text-xl font-bold text-blue-400">{{ selectedCandidate.details?.profile_r2?.toFixed(3) }}</p>
-                </div>
-                <div>
-                  <p class="text-[9px] text-slate-500 uppercase">Cobertura</p>
-                  <p class="text-xl font-bold text-amber-300">{{ ((selectedCandidate.details?.exp_coverage || 0) * 100).toFixed(0) }}%</p>
-                </div>
-                <div>
-                  <p class="text-[9px] text-slate-500 uppercase">Fantasmas</p>
-                  <p class="text-xl font-bold text-orange-400">{{ ((selectedCandidate.details?.ghost_fraction || 0) * 100).toFixed(1) }}%</p>
-                </div>
-                <div>
-                  <p class="text-[9px] text-slate-500 uppercase">Zero-Shift</p>
-                  <p class="text-xl font-bold text-white">{{ selectedCandidate.details?.zero_shift?.toFixed(3) }}°</p>
-                </div>
-                <div>
-                  <p class="text-[9px] text-slate-500 uppercase">Textura (r)</p>
-                  <p class="text-xl font-bold text-purple-300">{{ selectedCandidate.details?.r_pref?.toFixed(2) }}</p>
-                </div>
-              </div>
-              <p v-else class="text-slate-600 italic text-sm py-4">Inicie el refinamiento Rietveld para ver las métricas físicas detalladas.</p>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <div v-if="isMultiphaseModalOpen && multiphaseResult" class="fixed inset-0 z-[220] flex items-center justify-center p-6 bg-slate-950/90 backdrop-blur-sm">
-      <div class="bg-slate-900 border border-indigo-700/60 w-full max-w-6xl max-h-[95vh] rounded-3xl shadow-2xl flex flex-col overflow-hidden">
-        <div class="p-6 border-b border-slate-800 flex justify-between items-center bg-indigo-950/30">
-          <div>
-            <h2 class="text-3xl font-black text-white tracking-tighter">Refinamiento Rietveld Multifase</h2>
-            <p class="text-sm text-indigo-300 font-mono mt-1">
-              R'wp: {{ multiphaseResult.r_wp_net }}% | R²: {{ multiphaseResult.profile_r2 }} | Cobertura: {{ ((multiphaseResult.exp_coverage || 0) * 100).toFixed(0) }}%
-            </p>
-          </div>
-          <button @click="isMultiphaseModalOpen = false" class="text-slate-400 hover:text-white transition p-2">
-            <svg class="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
-          </button>
-        </div>
-
-        <div class="p-8 overflow-y-auto space-y-6">
-          <div class="bg-slate-950 p-6 rounded-2xl border border-slate-800">
-            <XrdChart
-              v-if="drxData"
-              :two-theta="drxData.twoTheta"
-              :intensity="drxData.intensity"
-              :theoretical-data="{ x: drxData.twoTheta, y: multiphaseResult.refined_y }"
-            />
-          </div>
-
-          <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            <div v-for="ph in multiphaseResult.phases" :key="ph.id" class="bg-slate-800/50 border border-slate-700 rounded-2xl p-4">
-              <div class="flex justify-between items-start">
-                <div>
-                  <span class="text-[10px] font-mono text-indigo-300">COD {{ ph.id }} | {{ ph.space_group }}</span>
-                  <h4 class="text-lg font-bold text-white">{{ ph.name || ph.formula }}</h4>
-                  <p class="text-xs font-mono text-slate-400">{{ ph.formula }}</p>
-                </div>
-                <div class="text-right">
-                  <p class="text-[10px] uppercase text-slate-400">Peso aprox.</p>
-                  <p class="text-2xl font-black text-emerald-400">{{ ph.approx_wt_pct != null ? `${ph.approx_wt_pct}%` : `${ph.intensity_share_pct}%` }}</p>
-                </div>
-              </div>
-              <p class="mt-3 text-xs font-mono text-slate-400">Área difractada: {{ ph.intensity_share_pct }}%</p>
-            </div>
+          <div class="border border-[var(--border-subtle)] overflow-x-auto">
+            <table class="sci-table">
+              <thead>
+                <tr>
+                  <th class="w-24">COD ID</th>
+                  <th>Fase / Fórmula</th>
+                  <th class="w-32">Grupo Espacial</th>
+                  <th class="w-56">Fracción Másica Aprox. (% wt)</th>
+                  <th class="w-36 text-right">Área Difractada (%)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="ph in multiphaseResult.phases" :key="ph.id">
+                  <td class="font-mono tabular-nums text-[var(--accent-text)]">{{ ph.id }}</td>
+                  <td>
+                    <span class="font-medium text-[var(--text-primary)] mr-2">{{ ph.name || 'Fase' }}</span>
+                    <span class="font-mono text-xs text-[var(--text-secondary)]">
+                      <FormulaText :formula="ph.formula" />
+                    </span>
+                  </td>
+                  <td class="font-mono text-xs text-[var(--text-secondary)]">{{ ph.space_group || '—' }}</td>
+                  <td>
+                    <div class="flex items-center gap-3">
+                      <span class="font-mono tabular-nums font-semibold w-14">
+                        {{ ph.approx_wt_pct != null ? `${ph.approx_wt_pct}%` : '—' }}
+                      </span>
+                      <div class="flex-1 h-1.5 bg-[var(--bg-subtle)]">
+                        <div
+                          class="h-full bg-[var(--support-success)]"
+                          :style="{ width: `${Math.min(100, Number(ph.approx_wt_pct ?? ph.intensity_share_pct ?? 0))}%` }"
+                        ></div>
+                      </div>
+                    </div>
+                  </td>
+                  <td class="font-mono tabular-nums text-right text-[var(--text-secondary)]">
+                    {{ ph.intensity_share_pct }}%
+                  </td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </div>
       </div>

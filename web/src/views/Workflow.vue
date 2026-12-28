@@ -1,25 +1,93 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import axios from 'axios';
+import { ANODE_SPECS } from '../utils/formatters';
+import { setActiveSample, workbenchState } from '../utils/workbenchState';
+
+interface FilePreviewMeta {
+  name: string;
+  sizeKb: string;
+  rows: number;
+  tthMin: number | null;
+  tthMax: number | null;
+}
 
 const router = useRouter();
 const file = ref<File | null>(null);
+const preview = ref<FilePreviewMeta | null>(null);
+const isDragging = ref(false);
 const kAlpha2Stripped = ref(false);
 const selectedAnode = ref('Cu');
 const isProcessing = ref(false);
+const errorMessage = ref('');
+const hasSavedSession = ref(false);
 
-const anodes = ['Cu', 'Mo', 'Co', 'Cr', 'Fe', 'W'];
+const selectedAnodeSpec = computed(
+  () => ANODE_SPECS.find((a) => a.symbol === selectedAnode.value) ?? ANODE_SPECS[0]!,
+);
+
+onMounted(() => {
+  hasSavedSession.value = Boolean(localStorage.getItem('current_drx_data'));
+});
+
+const inspectFile = async (selected: File) => {
+  file.value = selected;
+  errorMessage.value = '';
+  try {
+    const text = await selected.text();
+    const lines = text.split(/\r?\n/);
+    let rows = 0;
+    let minX = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    for (const raw of lines) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const parts = trimmed.replace(/;/g, ',').split(/[,\s\t]+/);
+      if (parts.length < 2) continue;
+      const xVal = Number(parts[0]);
+      const yVal = Number(parts[1]);
+      if (Number.isFinite(xVal) && Number.isFinite(yVal)) {
+        rows += 1;
+        if (xVal < minX) minX = xVal;
+        if (xVal > maxX) maxX = xVal;
+      }
+    }
+    preview.value = {
+      name: selected.name,
+      sizeKb: `${(selected.size / 1024).toFixed(1)} KB`,
+      rows,
+      tthMin: Number.isFinite(minX) ? minX : null,
+      tthMax: Number.isFinite(maxX) ? maxX : null,
+    };
+  } catch {
+    preview.value = {
+      name: selected.name,
+      sizeKb: `${(selected.size / 1024).toFixed(1)} KB`,
+      rows: 0,
+      tthMin: null,
+      tthMax: null,
+    };
+  }
+};
 
 const handleFileUpload = (event: Event) => {
   const target = event.target as HTMLInputElement;
-  file.value = target.files?.[0] ?? null;
+  const chosen = target.files?.[0];
+  if (chosen) void inspectFile(chosen);
+};
+
+const handleDrop = (event: DragEvent) => {
+  isDragging.value = false;
+  const chosen = event.dataTransfer?.files?.[0];
+  if (chosen) void inspectFile(chosen);
 };
 
 const startAnalysis = async () => {
   if (!file.value) return;
   isProcessing.value = true;
-  
+  errorMessage.value = '';
+
   const formData = new FormData();
   formData.append('file', file.value);
   formData.append('anode', selectedAnode.value);
@@ -27,19 +95,27 @@ const startAnalysis = async () => {
 
   try {
     const response = await axios.post('http://localhost:7071/api/upload', formData, {
-      headers: { 'Content-Type': 'multipart/form-data' }
+      headers: { 'Content-Type': 'multipart/form-data' },
     });
 
-    const drxData = response.data;
-    
-    router.push({
+    const drxData = {
+      ...response.data,
+      sampleName: response.data?.sampleName || file.value.name,
+      anode: response.data?.anode || selectedAnode.value,
+    };
+
+    localStorage.setItem('current_drx_data', JSON.stringify(drxData));
+    setActiveSample(drxData);
+
+    await router.push({
       path: '/analysis',
-      state: { drxData: JSON.stringify(drxData) }
+      state: { drxData: JSON.stringify(drxData) },
     });
-
-  } catch (error) {
-    console.error("Error en el flujo:", error);
-    alert("Hubo un error procesando el archivo.");
+  } catch (err: unknown) {
+    const msg = axios.isAxiosError(err)
+      ? String(err.response?.data?.error || err.response?.data || err.message)
+      : 'No se pudo conectar con los servicios de procesamiento (C# :7071 / Python :8000).';
+    errorMessage.value = `Error al procesar el difractograma: ${msg}`;
   } finally {
     isProcessing.value = false;
   }
@@ -47,57 +123,194 @@ const startAnalysis = async () => {
 </script>
 
 <template>
-  <div class="p-8 max-w-3xl mx-auto h-full flex flex-col justify-center">
-    <h1 class="text-4xl font-bold text-white mb-2 tracking-tight">Nuevo Experimento</h1>
-    <p class="text-slate-400 mb-10">Sube tu archivo RAW/CSV y configura los parámetros del equipo.</p>
-
-    <div class="bg-slate-800/50 p-8 rounded-2xl border border-slate-700 shadow-2xl">
-      
-      <div class="border-2 border-dashed border-slate-600 rounded-xl p-10 flex flex-col items-center justify-center bg-slate-900/50 hover:border-blue-500 transition-colors group">
-        <input type="file" @change="handleFileUpload" accept=".csv,.txt" class="hidden" id="file-upload" />
-        <label for="file-upload" class="cursor-pointer flex flex-col items-center w-full">
-          <svg class="w-12 h-12 text-slate-500 group-hover:text-blue-400 mb-4 transition-colors" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"></path></svg>
-          <span class="text-lg font-bold text-slate-300 group-hover:text-white">{{ file ? file.name : 'Selecciona o arrastra tu archivo' }}</span>
-        </label>
+  <div class="h-full flex flex-col overflow-hidden">
+    <div class="shrink-0 bg-[var(--bg-surface)] border-b border-[var(--border-subtle)] px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+      <div>
+        <p class="sci-label">Paso 01 · Adquisición</p>
+        <h1 class="text-[20px] font-semibold tracking-tight text-[var(--text-primary)] mt-0.5">
+          Importar Difractograma Experimental
+        </h1>
       </div>
 
-      <div class="mt-8 grid grid-cols-2 gap-6 bg-slate-900/50 p-6 rounded-xl border border-slate-700/50">
-        
-        <div>
-          <h3 class="text-xs font-bold text-slate-400 uppercase tracking-widest mb-3">Material del Ánodo</h3>
-          <div class="flex flex-wrap gap-2">
-            <button 
-              v-for="anode in anodes" :key="anode"
-              @click="selectedAnode = anode"
-              :class="['px-4 py-2 rounded font-bold font-mono transition-all', 
-                       selectedAnode === anode ? 'bg-blue-600 text-white shadow-[0_0_10px_rgba(37,99,235,0.5)]' : 'bg-slate-800 text-slate-400 hover:bg-slate-700']"
-            >
-              {{ anode }}
-            </button>
+      <div v-if="hasSavedSession" class="flex items-center gap-2">
+        <router-link to="/analysis" class="sci-btn sci-btn-secondary no-underline">
+          Reanudar sesión activa
+        </router-link>
+      </div>
+    </div>
+
+    <div class="flex-1 overflow-y-auto p-6">
+      <div class="max-w-[1320px] space-y-5">
+        <div v-if="errorMessage" class="sci-banner sci-banner-error">
+          <div class="text-[13px] text-[var(--text-primary)]">
+            <span class="font-semibold text-[var(--support-error)] mr-2">Fallo de adquisición</span>
+            <span>{{ errorMessage }}</span>
           </div>
+          <button @click="errorMessage = ''" class="sci-btn sci-btn-ghost h-6 px-2 text-xs">Cerrar</button>
         </div>
 
-        <div>
-          <h3 class="text-xs font-bold text-slate-400 uppercase tracking-widest mb-3">Preprocesamiento</h3>
-          <label class="flex items-center gap-3 cursor-pointer group mt-2">
-            <div class="relative flex items-center justify-center">
-              <input type="checkbox" v-model="kAlpha2Stripped" class="peer sr-only" />
-              <div class="w-6 h-6 bg-slate-800 border-2 border-slate-600 rounded peer-checked:bg-blue-600 peer-checked:border-blue-600 transition"></div>
-              <svg class="absolute w-4 h-4 text-white opacity-0 peer-checked:opacity-100 transition" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M5 13l4 4L19 7"></path></svg>
+        <div class="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+          <section class="xl:col-span-7 sci-panel">
+            <div class="sci-panel-header">
+              <span class="sci-label">Archivo de Escaneo 2θ–Intensidad</span>
+              <span class="font-mono text-[11px] text-[var(--text-muted)]">CSV · TXT · XY</span>
             </div>
-            <span class="text-slate-300 text-sm group-hover:text-white transition">El espectro ya tiene Stripping de <span class="font-mono text-blue-400 font-bold">K<sub>α2</sub></span></span>
-          </label>
+
+            <div class="p-5 space-y-4">
+              <div
+                @dragover.prevent="isDragging = true"
+                @dragleave.prevent="isDragging = false"
+                @drop.prevent="handleDrop"
+                :class="[
+                  'border border-dashed p-8 transition-colors text-center',
+                  isDragging
+                    ? 'border-[var(--accent)] bg-[var(--accent-tint)]'
+                    : 'border-[var(--border-strong)] bg-[var(--bg-canvas)] hover:border-[var(--accent)]'
+                ]"
+              >
+                <input
+                  id="file-upload"
+                  type="file"
+                  accept=".csv,.txt,.xy"
+                  class="hidden"
+                  @change="handleFileUpload"
+                />
+                <label for="file-upload" class="cursor-pointer flex flex-col items-center gap-2.5">
+                  <svg class="w-8 h-8 text-[var(--text-secondary)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                    <path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z" />
+                    <polyline points="14 2 14 8 20 8" />
+                    <line x1="12" y1="18" x2="12" y2="12" />
+                    <polyline points="9 15 12 12 15 15" />
+                  </svg>
+                  <div class="text-[13px] font-medium text-[var(--text-primary)]">
+                    {{ file ? file.name : 'Arrastra un archivo de difracción o haz clic para seleccionar' }}
+                  </div>
+                  <p class="text-[12px] text-[var(--text-muted)]">
+                    Columnas esperadas: ángulo 2θ (°) e intensidad (cuentas o u.a.), separados por coma, punto y coma o tabulador.
+                  </p>
+                </label>
+              </div>
+
+              <div v-if="preview" class="border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+                <div class="px-3 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] flex items-center justify-between">
+                  <span class="sci-label">Verificación de Archivo</span>
+                  <span class="sci-tag sci-tag-success">Lectura local válida</span>
+                </div>
+                <div class="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-subtle)]">
+                  <div class="p-3">
+                    <p class="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Archivo</p>
+                    <p class="font-mono text-[12px] text-[var(--text-primary)] truncate mt-0.5" :title="preview.name">{{ preview.name }}</p>
+                  </div>
+                  <div class="p-3">
+                    <p class="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Tamaño</p>
+                    <p class="font-mono text-[12px] text-[var(--text-primary)] tabular-nums mt-0.5">{{ preview.sizeKb }}</p>
+                  </div>
+                  <div class="p-3">
+                    <p class="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Puntos 2θ</p>
+                    <p class="font-mono text-[12px] text-[var(--text-primary)] tabular-nums mt-0.5">{{ preview.rows.toLocaleString('es-MX') }}</p>
+                  </div>
+                  <div class="p-3">
+                    <p class="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Rango 2θ</p>
+                    <p class="font-mono text-[12px] text-[var(--text-primary)] tabular-nums mt-0.5">
+                      {{ preview.tthMin !== null && preview.tthMax !== null ? `${preview.tthMin.toFixed(2)}° – ${preview.tthMax.toFixed(2)}°` : '—' }}
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="xl:col-span-5 sci-panel">
+            <div class="sci-panel-header">
+              <span class="sci-label">Parámetros Instrumentales</span>
+              <span class="font-mono text-[11px] text-[var(--accent-text)] tabular-nums">
+                λ = {{ selectedAnodeSpec.ka1.toFixed(5) }} Å
+              </span>
+            </div>
+
+            <div class="p-5 space-y-5">
+              <div>
+                <p class="sci-label mb-2.5">Fuente de Radiación (Ánodo Kα1 / Kα2)</p>
+                <div class="grid grid-cols-3 gap-2">
+                  <button
+                    v-for="anode in ANODE_SPECS"
+                    :key="anode.symbol"
+                    @click="selectedAnode = anode.symbol"
+                    :class="[
+                      'p-2.5 text-left border transition-colors cursor-pointer',
+                      selectedAnode === anode.symbol
+                        ? 'border-[var(--accent)] bg-[var(--accent-tint)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)]'
+                    ]"
+                  >
+                    <div class="flex items-baseline justify-between">
+                      <span class="font-mono font-semibold text-[14px] text-[var(--text-primary)]">{{ anode.symbol }}</span>
+                      <span class="text-[10px] text-[var(--text-muted)]">{{ anode.name }}</span>
+                    </div>
+                    <p class="font-mono text-[11px] text-[var(--text-secondary)] tabular-nums mt-1">
+                      {{ anode.ka1.toFixed(4) }} Å
+                    </p>
+                  </button>
+                </div>
+              </div>
+
+              <div class="border-t border-[var(--border-subtle)] pt-4">
+                <p class="sci-label mb-2.5">Corrección de Doblete Kα2</p>
+                <div class="space-y-2">
+                  <label
+                    :class="[
+                      'flex items-start gap-3 p-3 border cursor-pointer transition-colors',
+                      !kAlpha2Stripped
+                        ? 'border-[var(--accent)] bg-[var(--accent-tint)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]'
+                    ]"
+                  >
+                    <input type="radio" :value="false" v-model="kAlpha2Stripped" class="mt-0.5 accent-[var(--accent)]" />
+                    <div>
+                      <p class="text-[13px] font-medium text-[var(--text-primary)]">Aplicar sustracción Rachinger Kα2</p>
+                      <p class="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
+                        Recomendado para tubos estándar sin monocromador primario (relación Kα2/Kα1 = 0.50).
+                      </p>
+                    </div>
+                  </label>
+
+                  <label
+                    :class="[
+                      'flex items-start gap-3 p-3 border cursor-pointer transition-colors',
+                      kAlpha2Stripped
+                        ? 'border-[var(--accent)] bg-[var(--accent-tint)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]'
+                    ]"
+                  >
+                    <input type="radio" :value="true" v-model="kAlpha2Stripped" class="mt-0.5 accent-[var(--accent)]" />
+                    <div>
+                      <p class="text-[13px] font-medium text-[var(--text-primary)]">Espectro ya monocromado / Kα1 puro</p>
+                      <p class="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
+                        Omite el stripping de Rachinger y pasa directo a fondo SNIP y extracción sub-píxel de picos.
+                      </p>
+                    </div>
+                  </label>
+                </div>
+              </div>
+
+              <div class="border-t border-[var(--border-subtle)] pt-4 flex flex-col gap-2.5">
+                <button
+                  @click="startAnalysis"
+                  :disabled="!file || isProcessing"
+                  class="sci-btn sci-btn-primary sci-btn-lg w-full justify-between"
+                >
+                  <span>{{ isProcessing ? 'Procesando espectro (SNIP + Rachinger + Picos)...' : 'Procesar Difractograma' }}</span>
+                  <span class="font-mono text-xs">→</span>
+                </button>
+                <p class="text-[11px] font-mono text-[var(--text-muted)] flex justify-between">
+                  <span>Pipeline: C# :7071 → Python :8000</span>
+                  <span>{{ workbenchState.backendOnline ? 'Backend listo' : 'Verificar servicio' }}</span>
+                </p>
+              </div>
+            </div>
+          </section>
         </div>
       </div>
-
-      <button 
-        @click="startAnalysis" 
-        :disabled="!file || isProcessing"
-        class="mt-8 w-full bg-blue-600 hover:bg-blue-500 disabled:bg-slate-800 disabled:text-slate-600 text-white font-bold py-4 rounded-xl transition shadow-lg disabled:shadow-none"
-      >
-        {{ isProcessing ? 'Iniciando Motor Matemático...' : 'Procesar Difractograma' }}
-      </button>
-
     </div>
   </div>
 </template>
