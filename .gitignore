@@ -8,5 +8,7 @@ Py/SVN/
 node_modules/
 __pycache__/
 lib/
+*.db
 *.db-wal
 *.db-shm
+HanawaltIndex.db.zip
