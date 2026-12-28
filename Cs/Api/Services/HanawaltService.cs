@@ -127,7 +127,7 @@ namespace Api.Services
                        ({string.Join(" + ", scoreClauses)}) AS wscore,
                        ({string.Join(" + ", hitClauses)}) AS distinct_hits
                 FROM hanawalt_peaks
-                WHERE {string.Join(" OR ", whereClauses)}
+                WHERE rank <= 5 AND ({string.Join(" OR ", whereClauses)})
                 GROUP BY cod_id
                 HAVING distinct_hits >= @min_hits
                 ORDER BY distinct_hits DESC, wscore DESC

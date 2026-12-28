@@ -4,6 +4,7 @@ venv/
 Py/venv/
 Py/.venv/
 Py/cif_cache/
+Py/SVN/
 node_modules/
 __pycache__/
 lib/

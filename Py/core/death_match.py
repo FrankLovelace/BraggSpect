@@ -41,7 +41,9 @@ def _apply_rigor(
         peaks = c.get("theoreticalPeaks") or c.get("TheoreticalPeaks") or []
         if not peaks:
             continue
-        metrics = score_candidate_peaks(exp_tth, exp_rel, x_min, x_max, peaks, wl, base_tol=r.base_tol)
+        metrics = score_candidate_peaks(
+            exp_tth, exp_rel, x_min, x_max, peaks, wl, base_tol=r.base_tol, n_peaks_90=c.get("n_peaks_90")
+        )
         if metrics is None:
             continue
         if (

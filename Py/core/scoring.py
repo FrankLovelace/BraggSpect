@@ -110,6 +110,7 @@ def score_candidate_peaks(
     candidate_peaks: list[dict[str, Any]],
     anode_wl: float,
     base_tol: float = 0.16,
+    n_peaks_90: int | None = None,
 ) -> dict[str, Any] | None:
     if len(exp_tth) == 0 or not candidate_peaks:
         return None
@@ -181,6 +182,11 @@ def score_candidate_peaks(
     if not matched_mask[0]:
         raw_score *= 0.5
 
+    if n_peaks_90 is not None and n_peaks_90 > 0:
+        excess = max(1.0, n_peaks_90 / max(len(exp_tth) * 2.5, 15.0))
+        if excess > 1.0:
+            raw_score /= 1.0 + 0.25 * float(np.log(excess))
+
     final_score = round(max(0.0, min(100.0, raw_score * 100.0)), 1)
     return {
         "match_score": final_score,
@@ -209,7 +215,9 @@ def calculate_fast_match(
     survivors: list[dict[str, Any]] = []
     for c in candidates:
         peaks = c.get("theoreticalPeaks") or c.get("TheoreticalPeaks") or []
-        metrics = score_candidate_peaks(exp_tth, exp_rel, x_min, x_max, peaks, anode_wl, base_tol=0.18)
+        metrics = score_candidate_peaks(
+            exp_tth, exp_rel, x_min, x_max, peaks, anode_wl, base_tol=0.18, n_peaks_90=c.get("n_peaks_90")
+        )
         if metrics is None or metrics["match_score"] < 15.0:
             continue
         survivors.append({**c, **metrics})

@@ -251,12 +251,17 @@ def pipeline_score(data: PipelineRequest):
         with _open_db_readonly() as conn:
             cols = {row[1] for row in conn.execute("PRAGMA table_info(materials)").fetchall()}
             has_sg = "space_group" in cols
-            sg_select = ", m.space_group" if has_sg else ""
+            has_np90 = "n_peaks_90" in cols
+            extra_select = ""
+            if has_sg:
+                extra_select += ", m.space_group"
+            if has_np90:
+                extra_select += ", m.n_peaks_90"
             for start in range(0, len(unique_ids), chunk_size):
                 batch = unique_ids[start:start + chunk_size]
                 placeholders = ",".join(["?"] * len(batch))
                 query = (
-                    f"SELECT p.cod_id, p.d_spacing, p.intensity, m.formula{sg_select} "
+                    f"SELECT p.cod_id, p.d_spacing, p.intensity, m.formula{extra_select} "
                     f"FROM hanawalt_peaks p LEFT JOIN materials m ON p.cod_id = m.cod_id "
                     f"WHERE p.cod_id IN ({placeholders})"
                 )
@@ -268,8 +273,14 @@ def pipeline_score(data: PipelineRequest):
                             "formula": row[3] or "",
                             "theoreticalPeaks": [],
                         }
-                        if has_sg and row[4]:
-                            entry["spaceGroup"] = str(row[4])
+                        col_idx = 4
+                        if has_sg:
+                            if row[col_idx]:
+                                entry["spaceGroup"] = str(row[col_idx])
+                            col_idx += 1
+                        if has_np90:
+                            if row[col_idx] is not None:
+                                entry["n_peaks_90"] = int(row[col_idx])
                         candidates_dict[cid] = entry
                     candidates_dict[cid]["theoreticalPeaks"].append({
                         "d_spacing": float(row[1]),
@@ -292,8 +303,15 @@ def pipeline_score(data: PipelineRequest):
     y_exp = np.asarray(data.y, dtype=np.float64)
     wl = ANODES.get(data.anode, ANODES["Cu"])["ka1"]
 
-    if total_input > 40:
-        survivors = run_adaptive_death_match(x_exp, y_exp, candidate_list, wl, target_k=40)
+    avg_peaks = (
+        sum(len(c["theoreticalPeaks"]) for c in candidate_list) / total_input
+        if total_input > 0
+        else 0.0
+    )
+    adaptive_target_k = 15 if avg_peaks >= 6.0 else 40
+
+    if total_input > adaptive_target_k:
+        survivors = run_adaptive_death_match(x_exp, y_exp, candidate_list, wl, target_k=adaptive_target_k)
         mode = "ADAPTIVE_DEATH_MATCH"
     else:
         survivors = calculate_fast_match(x_exp, y_exp, candidate_list, wl)

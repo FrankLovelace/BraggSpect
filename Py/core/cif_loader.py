@@ -21,7 +21,10 @@ logging.getLogger("pymatgen").setLevel(logging.CRITICAL)
 BASE_DIR = Path(__file__).resolve().parent.parent
 CIF_CACHE_DIR = Path(os.environ.get("CIF_CACHE_DIR", str(BASE_DIR / "cif_cache")))
 LOCAL_COD_SVN_DIR = Path(os.environ.get("CIF_ROOT", str(BASE_DIR / "SVN" / "cod_cifs")))
-COD_CIF_URL = "https://www.crystallography.net/cod/{cod_id}.cif"
+COD_CIF_URLS = [
+    "https://www.crystallography.net/cod/{cod_id}.cif",
+    "https://qiserver.ugr.es/cod/{cod_id}.cif",
+]
 HTTP_HEADERS = {"User-Agent": "BraggSpect/0.3"}
 
 
@@ -35,8 +38,8 @@ def _cache_path(cod_id: int) -> Path:
 
 
 def _download_cif(cid: int, client: httpx.Client, retries: int = 3) -> str | None:
-    url = COD_CIF_URL.format(cod_id=cid)
     for attempt in range(retries):
+        url = COD_CIF_URLS[attempt % len(COD_CIF_URLS)].format(cod_id=cid)
         try:
             resp = client.get(url)
             if resp.status_code == 200 and resp.text.strip():
