@@ -13,6 +13,7 @@ import warnings
 
 import numpy as np
 from pymatgen.analysis.diffraction.xrd import ATOMIC_SCATTERING_PARAMS, XRDCalculator
+from pymatgen.core import Element
 from pymatgen.io.cif import CifParser
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 from tqdm import tqdm
@@ -223,33 +224,34 @@ def _parse_for_gpu(task: tuple[int, str, dict[str, int]]) -> dict:
 
 def _build_scattering_tables(torch, device):
     elems = list(ATOMIC_SCATTERING_PARAMS.keys())
-    a_list, b_list, c_list = [], [], []
+    a_list, b_list, z_list = [], [], []
     sym_to_idx: dict[str, int] = {}
 
     for i, sym in enumerate(elems):
         p = ATOMIC_SCATTERING_PARAMS[sym]
         a_vals = [0.0] * 4
         b_vals = [0.0] * 4
-        raw_c = p[-1]
-        c_val = float(raw_c[0] if isinstance(raw_c, (list, np.ndarray)) else raw_c)
-        pairs = p[:-1]
-        for j in range(min(4, len(pairs))):
-            a_vals[j] = float(pairs[j][0])
-            b_vals[j] = float(pairs[j][1])
+        for j in range(min(4, len(p))):
+            a_vals[j] = float(p[j][0])
+            b_vals[j] = float(p[j][1])
+        try:
+            z_val = float(Element(sym).Z)
+        except Exception:
+            z_val = 1.0
         a_list.append(a_vals)
         b_list.append(b_vals)
-        c_list.append(c_val)
+        z_list.append(z_val)
         sym_to_idx[sym] = i
 
     return (
         torch.tensor(a_list, device=device, dtype=torch.float32),
         torch.tensor(b_list, device=device, dtype=torch.float32),
-        torch.tensor(c_list, device=device, dtype=torch.float32),
+        torch.tensor(z_list, device=device, dtype=torch.float32),
         sym_to_idx,
     )
 
 
-def _gpu_compute_xrd(parsed: dict, max_peaks: int, tth_max: float, torch, device, a_tab, b_tab, c_tab) -> dict:
+def _gpu_compute_xrd(parsed: dict, max_peaks: int, tth_max: float, torch, device, a_tab, b_tab, z_tab) -> dict:
     try:
         with torch.no_grad():
             frac_coords = torch.from_numpy(parsed["frac_coords"]).to(device)
@@ -279,12 +281,11 @@ def _gpu_compute_xrd(parsed: dict, max_peaks: int, tth_max: float, torch, device
 
             hkl = hkl[mask]
             d_inv = d_inv[mask]
-            d_spacing = 1.0 / d_inv
 
             s2 = (0.5 * d_inv) ** 2
             a = a_tab[z_indices]
             b = b_tab[z_indices]
-            c = c_tab[z_indices]
+            z = z_tab[z_indices]
 
             n_hkl = len(hkl)
             intensities = torch.zeros(n_hkl, device=device, dtype=torch.float32)
@@ -295,10 +296,8 @@ def _gpu_compute_xrd(parsed: dict, max_peaks: int, tth_max: float, torch, device
                 end = i + chunk
                 h_c = hkl[i:end]
                 s2_c = s2[i:end]
-                f_ij = (
-                    (a.unsqueeze(0) * torch.exp(-b.unsqueeze(0) * s2_c.unsqueeze(1).unsqueeze(2))).sum(dim=2)
-                    + c.unsqueeze(0)
-                ) * occ.unsqueeze(0)
+                gauss_sum = (a.unsqueeze(0) * torch.exp(-b.unsqueeze(0) * s2_c.unsqueeze(1).unsqueeze(2))).sum(dim=2)
+                f_ij = (z.unsqueeze(0) - 41.78214 * s2_c.unsqueeze(1) * gauss_sum) * occ.unsqueeze(0)
                 phases = two_pi * (h_c @ frac_coords.t())
                 real = (f_ij * torch.cos(phases)).sum(dim=1)
                 imag = (f_ij * torch.sin(phases)).sum(dim=1)
@@ -455,7 +454,8 @@ def main() -> None:
 
     if use_gpu:
         tasks = [(cid, path, sym_map) for cid, path in pending]
-        with mp.Pool(processes=args.workers) as pool:
+        ctx = mp.get_context("spawn")
+        with ctx.Pool(processes=args.workers) as pool:
             for parsed in pool.imap_unordered(_parse_for_gpu, tasks, chunksize=16):
                 if parsed["status"] != "parsed":
                     failed_records.append({"id": parsed["id"], "reason": parsed["reason"]})
